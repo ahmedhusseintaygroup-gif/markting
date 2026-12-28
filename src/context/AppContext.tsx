@@ -22,6 +22,12 @@ import {
   defaultInspectionTemplates
 } from '../data/mockData';
 import {
+  buildDefaultClassPrices,
+  defaultSpaceCategories,
+  normalizeSpaceCategoryItem,
+  getSpacePriceForClassFromCategories
+} from '../lib/spacePricing';
+import {
   getSupabaseConfig,
   testSupabaseConnection,
   fetchBranchesFromSupabase,
@@ -56,6 +62,11 @@ import {
   generateEntityUuid,
   toDeterministicUuid
 } from '../lib/supabase';
+import {
+  hashPasswordAsync,
+  verifyPasswordAsync,
+  isPasswordHashed
+} from '../lib/authUtils';
 
 export type AppTab = 
   | 'overview'
@@ -195,13 +206,13 @@ interface AppContextType {
   users: SystemUser[];
   currentUser: SystemUser | null;
   promoterAttendanceLogs: PromoterAttendanceEntry[];
-  login: (identifier: string, password: string) => { success: boolean; error?: string; user?: SystemUser };
+  login: (identifier: string, password: string) => Promise<{ success: boolean; error?: string; user?: SystemUser }>;
   logout: () => void;
-  addUser: (userData: Omit<SystemUser, 'id' | 'createdAt'>) => SystemUser;
-  updateUser: (id: string, updated: Partial<SystemUser>) => void;
+  addUser: (userData: Omit<SystemUser, 'id' | 'createdAt'>) => Promise<SystemUser>;
+  updateUser: (id: string, updated: Partial<SystemUser>) => Promise<void>;
   toggleUserActive: (id: string) => void;
   deleteUser: (id: string) => void;
-  generateAllBranchAccounts: () => number;
+  generateAllBranchAccounts: (initialPassword: string) => Promise<number>;
   preliminaryApproveBooking: (id: string) => void;
   finalApproveBooking: (id: string) => void;
   preliminaryApproveEvent: (id: string) => void;
@@ -566,123 +577,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return saved ? JSON.parse(saved) : [];
   });
 
-  const buildDefaultClassPrices = (basePrice: number): Record<string, number> => ({
-    'Class A+': Math.round((basePrice * 1.2) / 500) * 500,
-    'Class A': basePrice,
-    'Class B': Math.round((basePrice * 0.75) / 500) * 500,
-    'Class C': Math.round((basePrice * 0.55) / 500) * 500
-  });
-
-  const defaultSpaceCategories: AdSpaceCategoryItem[] = [
-    {
-      id: 'cat-facade',
-      name: 'واجهة زجاجية',
-      fullTitle: 'واجهة زجاجية رئيسية كاملة',
-      defaultDimensions: '4.5م × 2.8م',
-      defaultMonthlyPrice: 25000,
-      classPrices: {
-        'Class A+': 30000,
-        'Class A': 25000,
-        'Class B': 18500,
-        'Class C': 13500
-      },
-      description: 'واجهة زجاجية رئيسية على الشارع العام بإضاءة كاملة ومعدل مشاهدة مرتفع',
-      defaultPhotoUrl: 'facade',
-      photos: []
-    },
-    {
-      id: 'cat-lightbox',
-      name: 'شاشة ضوئية',
-      fullTitle: 'شاشة ضوئية إلكترونية على الواجهة',
-      defaultDimensions: '3.0م × 2.0م',
-      defaultMonthlyPrice: 22000,
-      classPrices: {
-        'Class A+': 26500,
-        'Class A': 22000,
-        'Class B': 16500,
-        'Class C': 12000
-      },
-      description: 'شاشة ضوئية إلكترونية LED/Lightbox عالية السطوع على الواجهة',
-      defaultPhotoUrl: 'facade',
-      photos: []
-    },
-    {
-      id: 'cat-gondola',
-      name: 'رأس استاند جندولا',
-      fullTitle: 'رأس استاند جندولا رئيسي',
-      defaultDimensions: '1.2م × 1.9م',
-      defaultMonthlyPrice: 18000,
-      classPrices: {
-        'Class A+': 22000,
-        'Class A': 18000,
-        'Class B': 13500,
-        'Class C': 9500
-      },
-      description: 'موقع استراتيجي في تقاطع الممرات وأمام المدخل الرئيسي للصيدلية',
-      defaultPhotoUrl: 'shelf',
-      photos: []
-    },
-    {
-      id: 'cat-eye-level',
-      name: 'رف مستوى النظر',
-      fullTitle: 'رف مستوى النظر الماسي (Eye-Level)',
-      defaultDimensions: '1.0م × 0.4م',
-      defaultMonthlyPrice: 14000,
-      classPrices: {
-        'Class A+': 17000,
-        'Class A': 14000,
-        'Class B': 10500,
-        'Class C': 7500
-      },
-      description: 'رف مميز في مستوى نظر العميل داخل قسم التجميل والعناية الشخصية',
-      defaultPhotoUrl: 'shelf',
-      photos: []
-    },
-    {
-      id: 'cat-pos',
-      name: 'استاند كاشير POS',
-      fullTitle: 'استاند كاشير الدفع السريع POS',
-      defaultDimensions: '0.6م × 0.8م',
-      defaultMonthlyPrice: 8500,
-      classPrices: {
-        'Class A+': 10500,
-        'Class A': 8500,
-        'Class B': 6500,
-        'Class C': 4500
-      },
-      description: 'بجوار نقطة الدفع والمحاسبة الرئيسية للمنتجات سريعة الحركة',
-      defaultPhotoUrl: 'shelf',
-      photos: []
-    },
-    {
-      id: 'cat-outdoor',
-      name: 'مساحة خارجية',
-      fullTitle: 'مساحة خارجية لجناح بروموتر ترويجي',
-      defaultDimensions: '3.0م × 3.0م',
-      defaultMonthlyPrice: 15000,
-      classPrices: {
-        'Class A+': 18000,
-        'Class A': 15000,
-        'Class B': 11500,
-        'Class C': 8500
-      },
-      description: 'مساحة خارجية مجهزة أمام الفرع للفعاليات والقوافل الطبية',
-      defaultPhotoUrl: 'promoter',
-      photos: []
-    }
-  ];
-
-  const normalizeSpaceCategoryItem = (cat: AdSpaceCategoryItem): AdSpaceCategoryItem => {
-    const defaultMatch = defaultSpaceCategories.find(d => d.id === cat.id || d.name === cat.name);
-    const baseFallbacks = defaultMatch?.classPrices || buildDefaultClassPrices(cat.defaultMonthlyPrice || 15000);
-    return {
-      ...cat,
-      classPrices: {
-        ...baseFallbacks,
-        ...(cat.classPrices || {})
-      }
-    };
-  };
 
   const [spaceCategories, setSpaceCategories] = useState<AdSpaceCategoryItem[]>(() => {
     const saved = localStorage.getItem('tay_group_v2_space_categories');
@@ -699,25 +593,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return defaultSpaceCategories;
   });
 
-  const buildDefaultSeedUsers = (_branchList: Branch[]): SystemUser[] => {
-    const today = new Date().toISOString().split('T')[0];
-
-    return [
-      {
-        id: 'usr-admin-001',
-        employeeCode: 'ADM-001',
-        phone: '01000000001',
-        password: '123456',
-        name: 'مدير النظام - صيدليات طاي',
-        role: 'system_admin',
-        jobTitle: 'مدير النظام وتقنية المعلومات',
-        isActive: true,
-        permissions: getDefaultPermissionsForRole('system_admin'),
-        createdAt: today,
-        notes: 'الحساب الرئيسي لإدارة النظام وإضافة المستخدمين والصلاحيات الفعلية'
-      }
-    ];
-  };
+  const buildDefaultSeedUsers = (_branchList: Branch[]): SystemUser[] => [];
 
   const [users, setUsers] = useState<SystemUser[]>(() => {
     const saved = localStorage.getItem('tay_group_v2_users');
@@ -737,7 +613,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (savedSession) {
       try {
         const parsed: SystemUser = JSON.parse(savedSession);
-        if (parsed && parsed.id && parsed.isActive) return parsed;
+        if (parsed && parsed.id && parsed.isActive) return { ...parsed, password: '' };
       } catch {
         // ignore
       }
@@ -796,7 +672,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const recentlyDeletedInspectionsRef = useRef<Map<string, number>>(new Map());
   const recentlyDeletedPromoterIdsRef = useRef<Map<string, number>>(new Map());
 
-  const DELETE_GRACE_MS = 30_000;
+  const DELETE_GRACE_MS = 60_000;
 
   const isIdProtectedDeleted = (
     id: string,
@@ -1081,10 +957,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         spaceCategoriesRef.current = normalizedCats;
         setSpaceCategories(normalizedCats);
       }
-      if (!errs.appStateMeta && allCloud.systemUsers && allCloud.systemUsers.length > 0) {
-        usersRef.current = allCloud.systemUsers;
-        setUsers(allCloud.systemUsers);
-      }
       if (!errs.appStateMeta && Array.isArray(allCloud.promoterAttendanceLogs)) {
         promoterAttendanceLogsRef.current = allCloud.promoterAttendanceLogs;
         setPromoterAttendanceLogs(allCloud.promoterAttendanceLogs);
@@ -1100,7 +972,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     } else {
       setSupabaseStatus('unconfigured');
       setSupabaseMessage(
-        `تم تحميل (${activeBranches.length}) فرع فقط لأن مفتاح الخادم السحابي (SUPABASE_SERVICE_ROLE_KEY) غير مضاف في إعدادات الاستضافة (Secrets) حالياً. أضفه لإظهار وحفظ الإيفينتات والشركات والحجوزات.`
+        `تم تحميل (${activeBranches.length}) فرع بنجاح (الوضع المقيد بالصلاحيات المحدودة نشط).`
       );
     }
   };
@@ -1269,7 +1141,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         inspectionTemplates,
         availableClasses,
         spaceCategories,
-        systemUsers: users,
         promoterAttendanceLogs
       });
       if (res.success) {
@@ -1358,6 +1229,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [spaceCategories]);
 
   useEffect(() => {
+    // ترقية أي كلمة مرور محلية قديمة غير مشفرة إلى تجزئة SHA-256 تلقائياً
+    const hasPlaintext = users.some(u => u.password && !isPasswordHashed(u.password));
+    if (hasPlaintext) {
+      Promise.all(
+        users.map(async u =>
+          u.password && !isPasswordHashed(u.password)
+            ? { ...u, password: await hashPasswordAsync(u.password) }
+            : u
+        )
+      ).then(hashedUsers => {
+        usersRef.current = hashedUsers;
+        setUsers(hashedUsers);
+        safeSetLocalStorage('tay_group_v2_users', hashedUsers);
+      });
+      return;
+    }
+
     safeSetLocalStorage('tay_group_v2_users', users);
     if (currentUser) {
       const updatedCurrent = users.find(u => u.id === currentUser.id);
@@ -1366,16 +1254,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           setCurrentUser(null);
           localStorage.removeItem('tay_group_v2_current_user');
         } else {
-          const normalizedUser =
+          const normalizedUser: SystemUser =
             updatedCurrent.role === 'company_promoter'
               ? {
                   ...updatedCurrent,
+                  password: '',
                   permissions: {
                     ...updatedCurrent.permissions,
                     canViewEvents: false
                   }
                 }
-              : updatedCurrent;
+              : { ...updatedCurrent, password: '' };
           setCurrentUser(normalizedUser);
           safeSetLocalStorage('tay_group_v2_current_user', normalizedUser);
           if (normalizedUser.role === 'company_promoter') {
@@ -1390,15 +1279,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     safeSetLocalStorage('tay_group_v2_promoter_attendance', promoterAttendanceLogs);
   }, [promoterAttendanceLogs]);
 
-  // دوال تسجيل الدخول وإدارة المستخدمين والصلاحيات
-  const login = (identifier: string, password: string): { success: boolean; error?: string; user?: SystemUser } => {
+  // دوال تسجيل الدخول وإدارة المستخدمين والصلاحيات (بدون مزامنة كلمات المرور إلى __APP_STATE_META__)
+  const login = async (
+    identifier: string,
+    password: string
+  ): Promise<{ success: boolean; error?: string; user?: SystemUser }> => {
     const cleanId = identifier.trim().toLowerCase();
     const cleanPass = password.trim();
     if (!cleanId || !cleanPass) {
       return { success: false, error: 'يرجى إدخال الكود الوظيفي أو رقم الموبايل وكلمة المرور' };
     }
 
-    const foundUser = users.find(
+    const activeUsers = usersRef.current;
+    const foundUser = activeUsers.find(
       u =>
         u.employeeCode.trim().toLowerCase() === cleanId ||
         u.phone.trim() === cleanId ||
@@ -1406,11 +1299,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     );
 
     if (!foundUser) {
-      return { success: false, error: 'لم يتم العثور على مستخدم بهذا الكود الوظيفي أو رقم الموبايل' };
+      return { success: false, error: 'بيانات الدخول غير صحيحة' };
     }
 
-    if (foundUser.password !== cleanPass) {
-      return { success: false, error: 'كلمة المرور غير صحيحة' };
+    const isMatch = await verifyPasswordAsync(foundUser.password, cleanPass);
+    if (!isMatch) {
+      return { success: false, error: 'بيانات الدخول غير صحيحة' };
     }
 
     if (!foundUser.isActive) {
@@ -1418,41 +1312,42 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     const nowStr = new Date().toLocaleString('ar-EG');
-    const loggedInUser: SystemUser = {
+    const hashedPass = isPasswordHashed(foundUser.password)
+      ? foundUser.password
+      : await hashPasswordAsync(cleanPass);
+
+    const updatedStoredUser: SystemUser = {
       ...foundUser,
+      password: hashedPass,
       lastLoginAt: nowStr
     };
+    const sessionUser: SystemUser = {
+      ...updatedStoredUser,
+      password: ''
+    };
 
-    const nextUsers = users.map(u => (u.id === foundUser.id ? loggedInUser : u));
+    const nextUsers = activeUsers.map(u => (u.id === foundUser.id ? updatedStoredUser : u));
+    usersRef.current = nextUsers;
     setUsers(nextUsers);
-    setCurrentUser(loggedInUser);
-    safeSetLocalStorage('tay_group_v2_current_user', loggedInUser);
+    safeSetLocalStorage('tay_group_v2_users', nextUsers);
+    setCurrentUser(sessionUser);
+    safeSetLocalStorage('tay_group_v2_current_user', sessionUser);
 
-    if (loggedInUser.role === 'branch_user') {
-      if (loggedInUser.branchId) {
-        setSelectedBranchId(loggedInUser.branchId);
+    if (sessionUser.role === 'branch_user') {
+      if (sessionUser.branchId) {
+        setSelectedBranchId(sessionUser.branchId);
       }
       setActiveTab('events');
-    } else if (loggedInUser.role === 'company_promoter') {
-      if (loggedInUser.branchId) {
-        setSelectedBranchId(loggedInUser.branchId);
+    } else if (sessionUser.role === 'company_promoter') {
+      if (sessionUser.branchId) {
+        setSelectedBranchId(sessionUser.branchId);
       }
       setActiveTab('promoter_portal');
     } else {
       setActiveTab('overview');
     }
 
-    upsertExtendedAppStateToSupabase(
-      branches,
-      permanentPromoters,
-      inspectionTemplates,
-      availableClasses,
-      spaceCategories,
-      nextUsers,
-      promoterAttendanceLogs
-    );
-
-    return { success: true, user: loggedInUser };
+    return { success: true, user: sessionUser };
   };
 
   const logout = () => {
@@ -1460,96 +1355,59 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     localStorage.removeItem('tay_group_v2_current_user');
   };
 
-  const addUser = (userData: Omit<SystemUser, 'id' | 'createdAt'>): SystemUser => {
+  const addUser = async (userData: Omit<SystemUser, 'id' | 'createdAt'>): Promise<SystemUser> => {
+    const hashedPassword = await hashPasswordAsync(userData.password);
     const newUser: SystemUser = {
       ...userData,
+      password: hashedPassword,
       id: `usr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       createdAt: new Date().toISOString().split('T')[0]
     };
-    const nextUsers = [newUser, ...users];
-    setUsers(nextUsers);
-    upsertExtendedAppStateToSupabase(
-      branches,
-      permanentPromoters,
-      inspectionTemplates,
-      availableClasses,
-      spaceCategories,
-      nextUsers,
-      promoterAttendanceLogs
-    ).then(ok => {
-      if (ok) {
-        setSupabaseStatus('connected');
-        setSupabaseMessage(`تم إضافة وحفظ المستخدم "${newUser.name}" في Supabase بنجاح ✓`);
-      }
-    });
-    return newUser;
-  };
-
-  const updateUser = (id: string, updated: Partial<SystemUser>) => {
-    const nextUsers = users.map(u => (u.id === id ? { ...u, ...updated } : u));
-    setUsers(nextUsers);
-    upsertExtendedAppStateToSupabase(
-      branches,
-      permanentPromoters,
-      inspectionTemplates,
-      availableClasses,
-      spaceCategories,
-      nextUsers,
-      promoterAttendanceLogs
-    ).then(ok => {
-      if (ok) {
-        setSupabaseStatus('connected');
-        setSupabaseMessage('تم تحديث بيانات وصلاحيات المستخدم في Supabase بنجاح ✓');
-      }
-    });
-  };
-
-  const toggleUserActive = (id: string) => {
-    const target = users.find(u => u.id === id);
-    if (!target) return;
-    const nextUsers = users.map(u => (u.id === id ? { ...u, isActive: !u.isActive } : u));
-    setUsers(nextUsers);
-    upsertExtendedAppStateToSupabase(
-      branches,
-      permanentPromoters,
-      inspectionTemplates,
-      availableClasses,
-      spaceCategories,
-      nextUsers,
-      promoterAttendanceLogs
-    );
-  };
-
-  const deleteUser = (id: string) => {
-    const previousUsers = usersRef.current;
-    const deletedUser = previousUsers.find(u => u.id === id);
-    const nextUsers = previousUsers.filter(u => u.id !== id);
+    const nextUsers = [newUser, ...usersRef.current];
     usersRef.current = nextUsers;
     setUsers(nextUsers);
     safeSetLocalStorage('tay_group_v2_users', nextUsers);
-    upsertExtendedAppStateToSupabase(
-      branchesRef.current,
-      permanentPromotersRef.current,
-      inspectionTemplatesRef.current,
-      availableClassesRef.current,
-      spaceCategoriesRef.current,
-      nextUsers,
-      promoterAttendanceLogsRef.current
-    ).then(ok => {
-      if (ok) {
-        setSupabaseStatus('connected');
-        notifyEventsAction('success', `تم حذف المستخدم "${deletedUser?.name || ''}" بنجاح ✓`);
-      } else {
-        usersRef.current = previousUsers;
-        setUsers(previousUsers);
-        safeSetLocalStorage('tay_group_v2_users', previousUsers);
-        notifyEventsAction('error', 'تعذر حذف المستخدم من السحابة. يرجى المحاولة مرة أخرى.');
-      }
-    });
+    return newUser;
   };
 
-  const generateAllBranchAccounts = (): number => {
-    const existingCodes = new Set(users.map(u => u.employeeCode.toUpperCase()));
+  const updateUser = async (id: string, updated: Partial<SystemUser>) => {
+    const resolvedUpdate: Partial<SystemUser> = { ...updated };
+    if (typeof resolvedUpdate.password === 'string' && resolvedUpdate.password.trim()) {
+      resolvedUpdate.password = await hashPasswordAsync(resolvedUpdate.password);
+    } else {
+      delete resolvedUpdate.password;
+    }
+
+    const nextUsers = usersRef.current.map(u => (u.id === id ? { ...u, ...resolvedUpdate } : u));
+    usersRef.current = nextUsers;
+    setUsers(nextUsers);
+    safeSetLocalStorage('tay_group_v2_users', nextUsers);
+  };
+
+  const toggleUserActive = (id: string) => {
+    const target = usersRef.current.find(u => u.id === id);
+    if (!target) return;
+    const nextUsers = usersRef.current.map(u => (u.id === id ? { ...u, isActive: !u.isActive } : u));
+    usersRef.current = nextUsers;
+    setUsers(nextUsers);
+    safeSetLocalStorage('tay_group_v2_users', nextUsers);
+  };
+
+  const deleteUser = (id: string) => {
+    const deletedUser = usersRef.current.find(u => u.id === id);
+    const nextUsers = usersRef.current.filter(u => u.id !== id);
+    usersRef.current = nextUsers;
+    setUsers(nextUsers);
+    safeSetLocalStorage('tay_group_v2_users', nextUsers);
+    notifyEventsAction('success', `تم حذف المستخدم "${deletedUser?.name || ''}" بنجاح ✓`);
+  };
+
+  const generateAllBranchAccounts = async (initialPassword: string): Promise<number> => {
+    const cleanPass = initialPassword.trim();
+    if (cleanPass.length < 8) return 0;
+
+    const hashedPass = await hashPasswordAsync(cleanPass);
+    const existingCodes = new Set(usersRef.current.map(u => u.employeeCode.toUpperCase()));
     const today = new Date().toISOString().split('T')[0];
     const createdUsers: SystemUser[] = [];
 
@@ -1561,7 +1419,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           id: `usr-branch-${branch.code.toLowerCase()}-${Date.now()}-${idx}`,
           employeeCode: branch.code,
           phone: branch.phone || `0100999${String(idx + 1).padStart(4, '0')}`,
-          password: '123456',
+          password: hashedPass,
           name: `مدير ${branch.name}`,
           role: 'branch_user',
           jobTitle: `حساب فرع (${branch.code})`,
@@ -1577,17 +1435,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
 
     if (createdUsers.length > 0) {
-      const nextUsers = [...users, ...createdUsers];
+      const nextUsers = [...usersRef.current, ...createdUsers];
+      usersRef.current = nextUsers;
       setUsers(nextUsers);
-      upsertExtendedAppStateToSupabase(
-        branches,
-        permanentPromoters,
-        inspectionTemplates,
-        availableClasses,
-        spaceCategories,
-        nextUsers,
-        promoterAttendanceLogs
-      );
+      safeSetLocalStorage('tay_group_v2_users', nextUsers);
     }
 
     return createdUsers.length;
@@ -1622,26 +1473,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     spaceNameOrId: string,
     classTier?: string,
     categoriesSource: AdSpaceCategoryItem[] = spaceCategories
-  ): number => {
-    const cleanTarget = (spaceNameOrId || '').trim();
-    const matchedCat =
-      categoriesSource.find(
-        c =>
-          c.id === cleanTarget ||
-          c.name === cleanTarget ||
-          c.fullTitle === cleanTarget ||
-          cleanTarget.includes(c.name) ||
-          (c.fullTitle && cleanTarget.includes(c.fullTitle))
-      ) || categoriesSource[0];
-
-    if (!matchedCat) return 15000;
-
-    if (classTier && matchedCat.classPrices && typeof matchedCat.classPrices[classTier] === 'number') {
-      return matchedCat.classPrices[classTier];
-    }
-
-    return matchedCat.defaultMonthlyPrice || 15000;
-  };
+  ): number => getSpacePriceForClassFromCategories(spaceNameOrId, classTier, categoriesSource);
 
   /**
    * تعميم أسعار الكلاسات على كافة المساحات والأماكن المصورة في جميع فروع الكلاس
@@ -1895,17 +1727,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const deleteSpaceCategory = (id: string) => {
-    const targetCat = spaceCategories.find(c => c.id === id);
-    const nextCats = spaceCategories.filter(c => c.id !== id);
+    const previousCats = spaceCategoriesRef.current;
+    const previousBranches = branchesRef.current;
+    const previousSlots = branchSlotsRef.current;
+
+    const targetCat = previousCats.find(c => c.id === id);
+    if (!targetCat) return;
+
+    const nextCats = previousCats.filter(c => c.id !== id);
+    spaceCategoriesRef.current = nextCats;
     setSpaceCategories(nextCats);
     safeSetLocalStorage('tay_group_v2_space_categories', nextCats);
 
-    let nextBranches = branches;
-    if (targetCat?.name) {
-      const catNameToDelete = targetCat.name;
+    let nextBranches = previousBranches;
+    const catNameToDelete = targetCat.name;
+    const vacantSlotIdsToDelete: string[] = [];
 
+    if (catNameToDelete) {
       // إزالة الكاتجري المحذوف من أعداد المساحات المسجلة داخل الفروع
-      nextBranches = branches.map(b => {
+      nextBranches = previousBranches.map(b => {
         if (!b.categoryCounts || b.categoryCounts[catNameToDelete] === undefined) return b;
         const cleanedCounts = { ...b.categoryCounts };
         delete cleanedCounts[catNameToDelete];
@@ -1914,25 +1754,59 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           categoryCounts: cleanedCounts
         };
       });
+      branchesRef.current = nextBranches;
       setBranches(nextBranches);
+      safeSetLocalStorage('tay_group_v2_branches', nextBranches);
 
       // إزالة المساحات الشاغرة المرتبطة بهذا الكاتجري المحذوف (مع الإبقاء على أي مساحة مشغولة بعقد نشط)
-      const vacantSlotIdsToDelete = branchSlots
-        .filter(s => s.slotType === catNameToDelete && s.status !== 'occupied')
-        .map(s => s.id);
+      previousSlots.forEach(s => {
+        if (s.slotType === catNameToDelete && s.status !== 'occupied') {
+          vacantSlotIdsToDelete.push(s.id);
+        }
+      });
+
       if (vacantSlotIdsToDelete.length > 0) {
         const deleteSet = new Set(vacantSlotIdsToDelete);
-        setBranchSlots(prev => prev.filter(s => !deleteSet.has(s.id)));
         vacantSlotIdsToDelete.forEach(slotId => {
-          deleteBranchSlotFromSupabase(slotId);
+          pendingDeletedSlotIdsRef.current.add(slotId);
+          recentlyDeletedSlotsRef.current.set(slotId, Date.now() + DELETE_GRACE_MS);
+        });
+        const nextSlots = previousSlots.filter(s => !deleteSet.has(s.id));
+        branchSlotsRef.current = nextSlots;
+        setBranchSlots(nextSlots);
+        safeSetLocalStorage('tay_group_v2_branch_slots', nextSlots);
+        Promise.all(vacantSlotIdsToDelete.map(slotId => deleteBranchSlotDetailedFromSupabase(slotId))).then(results => {
+          vacantSlotIdsToDelete.forEach((slotId, idx) => {
+            pendingDeletedSlotIdsRef.current.delete(slotId);
+            if (!results[idx]?.success) {
+              recentlyDeletedSlotsRef.current.delete(slotId);
+            }
+          });
         });
       }
     }
 
-    upsertExtendedAppStateToSupabase(nextBranches, permanentPromoters, inspectionTemplates, availableClasses, nextCats).then(ok => {
+    upsertExtendedAppStateToSupabase(
+      nextBranches,
+      permanentPromotersRef.current,
+      inspectionTemplatesRef.current,
+      availableClassesRef.current,
+      nextCats,
+      usersRef.current,
+      promoterAttendanceLogsRef.current
+    ).then(ok => {
       if (ok) {
         setSupabaseStatus('connected');
-        setSupabaseMessage(`تم مسح الكاتجري "${targetCat?.name || ''}" وتحديث قاعدة بيانات Supabase ✓`);
+        setSupabaseMessage(`تم مسح الكاتجري "${targetCat.name}" وتحديث قاعدة بيانات Supabase ✓`);
+        notifyEventsAction('success', `تم مسح الكاتجري "${targetCat.name}" بنجاح ✓`);
+      } else {
+        spaceCategoriesRef.current = previousCats;
+        setSpaceCategories(previousCats);
+        safeSetLocalStorage('tay_group_v2_space_categories', previousCats);
+        branchesRef.current = previousBranches;
+        setBranches(previousBranches);
+        safeSetLocalStorage('tay_group_v2_branches', previousBranches);
+        notifyEventsAction('error', `تعذر مسح الكاتجري "${targetCat.name}" من السحابة. يرجى المحاولة مرة أخرى.`);
       }
     });
   };
@@ -1958,7 +1832,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const deleteSpaceCategoryPhoto = (categoryId: string, photoUrlToRemove?: string) => {
-    const nextCats = spaceCategories.map(c => {
+    const previousCats = spaceCategoriesRef.current;
+    const nextCats = previousCats.map(c => {
       if (c.id !== categoryId) return c;
       const existingPhotos = Array.isArray(c.photos) ? c.photos : [];
       if (photoUrlToRemove) {
@@ -1978,11 +1853,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         photos: []
       };
     });
+    spaceCategoriesRef.current = nextCats;
     setSpaceCategories(nextCats);
-    upsertExtendedAppStateToSupabase(branches, permanentPromoters, inspectionTemplates, availableClasses, nextCats).then(ok => {
+    safeSetLocalStorage('tay_group_v2_space_categories', nextCats);
+    upsertExtendedAppStateToSupabase(
+      branchesRef.current,
+      permanentPromotersRef.current,
+      inspectionTemplatesRef.current,
+      availableClassesRef.current,
+      nextCats,
+      usersRef.current,
+      promoterAttendanceLogsRef.current
+    ).then(ok => {
       if (ok) {
         setSupabaseStatus('connected');
         setSupabaseMessage('تم مسح الصورة من الكاتجري وتحديث Supabase ✓');
+        notifyEventsAction('success', 'تم مسح صورة الكاتجري بنجاح ✓');
+      } else {
+        spaceCategoriesRef.current = previousCats;
+        setSpaceCategories(previousCats);
+        safeSetLocalStorage('tay_group_v2_space_categories', previousCats);
+        notifyEventsAction('error', 'تعذر مسح صورة الكاتجري من السحابة. يرجى المحاولة مرة أخرى.');
       }
     });
   };
@@ -2232,9 +2123,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const deleteBranch = async (id: string): Promise<{ success: boolean; error?: string }> => {
-    const branchToDelete = branches.find(b => b.id === id);
-    const previousBranches = branches;
-    const nextBranches = branches.filter(b => b.id !== id);
+    const previousBranches = branchesRef.current;
+    const branchToDelete = previousBranches.find(b => b.id === id);
+    const nextBranches = previousBranches.filter(b => b.id !== id);
     const fallbackBranchId = nextBranches.find(b => b.id && b.id !== id)?.id;
 
     // الحذف السحابي أولاً مع نقل مرجع الميتاداتا وتنظيف السجلات التابعة حتى لا يرجع الفرع بعد التحديث
@@ -2243,18 +2134,74 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (!cloudRes.success) {
         const errMsg = cloudRes.error || 'تعذر حذف الفرع حالياً. يرجى المحاولة مرة أخرى.';
         setSupabaseMessage(`تعذر حذف الفرع "${branchToDelete?.name || ''}": ${errMsg}`);
+        notifyEventsAction('error', errMsg);
         return { success: false, error: errMsg };
       }
     }
 
+    const graceUntil = Date.now() + DELETE_GRACE_MS;
+    const nextSlots = branchSlotsRef.current.filter(s => {
+      if (s.branchId === id) {
+        recentlyDeletedSlotsRef.current.set(s.id, graceUntil);
+        return false;
+      }
+      return true;
+    });
+    const nextBookings = bookingsRef.current.filter(bk => {
+      if (bk.branchId === id) {
+        recentlyDeletedBookingsRef.current.set(bk.id, graceUntil);
+        return false;
+      }
+      return true;
+    });
+    const nextEvents = eventsRef.current.filter(ev => {
+      if (ev.branchId === id) {
+        recentlyDeletedEventsRef.current.set(ev.id, graceUntil);
+        return false;
+      }
+      return true;
+    });
+    const nextPromoters = permanentPromotersRef.current.filter(pp => {
+      if (pp.branchId === id) {
+        recentlyDeletedPromoterIdsRef.current.set(pp.id, graceUntil);
+        return false;
+      }
+      return true;
+    });
+    const nextInspections = inspectionsRef.current.filter(insp => {
+      if (insp.branchId === id) {
+        recentlyDeletedInspectionsRef.current.set(insp.id, graceUntil);
+        return false;
+      }
+      return true;
+    });
+
+    branchesRef.current = nextBranches;
+    branchSlotsRef.current = nextSlots;
+    bookingsRef.current = nextBookings;
+    eventsRef.current = nextEvents;
+    permanentPromotersRef.current = nextPromoters;
+    inspectionsRef.current = nextInspections;
+
     setBranches(nextBranches);
+    setBranchSlots(nextSlots);
+    setBookings(nextBookings);
+    setEvents(nextEvents);
+    setPermanentPromoters(nextPromoters);
+    setInspections(nextInspections);
+    setFieldReports(prev => {
+      const next = prev.filter(rep => rep.branchId !== id);
+      safeSetLocalStorage('tay_group_v2_reports', next);
+      return next;
+    });
+
     safeSetLocalStorage('tay_group_v2_branches', nextBranches);
-    setBranchSlots(prev => prev.filter(s => s.branchId !== id));
-    setBookings(prev => prev.filter(bk => bk.branchId !== id));
-    setEvents(prev => prev.filter(ev => ev.branchId !== id));
-    setPermanentPromoters(prev => prev.filter(pp => pp.branchId !== id));
-    setInspections(prev => prev.filter(insp => insp.branchId !== id));
-    setFieldReports(prev => prev.filter(rep => rep.branchId !== id));
+    safeSetLocalStorage('tay_group_v2_branch_slots', nextSlots);
+    safeSetLocalStorage('tay_group_v2_bookings', nextBookings);
+    safeSetLocalStorage('tay_group_v2_events', nextEvents);
+    safeSetLocalStorage('tay_group_v2_permanent_promoters', nextPromoters);
+    safeSetLocalStorage('tay_group_v2_inspections', nextInspections);
+
     if (selectedBranchId === id) {
       setSelectedBranchId(null);
     }
@@ -2262,15 +2209,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (getSupabaseConfig().isConfigured && nextBranches.length > 0 && previousBranches.length !== nextBranches.length) {
       await upsertExtendedAppStateToSupabase(
         nextBranches,
-        permanentPromoters.filter(pp => pp.branchId !== id),
-        inspectionTemplates,
-        availableClasses,
-        spaceCategories,
-        users,
-        promoterAttendanceLogs
+        nextPromoters,
+        inspectionTemplatesRef.current,
+        availableClassesRef.current,
+        spaceCategoriesRef.current,
+        usersRef.current,
+        promoterAttendanceLogsRef.current
       );
       setSupabaseStatus('connected');
       setSupabaseMessage(`تم حذف الفرع "${branchToDelete?.name || id}" نهائياً من الجهاز ومن Supabase ✓`);
+      notifyEventsAction('success', `تم حذف الفرع "${branchToDelete?.name || id}" نهائياً بنجاح ✓`);
     }
 
     return { success: true };
@@ -2693,7 +2641,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const deleteEvent = (id: string) => {
-    const previous = eventsRef.current.find(e => e.id === id);
+    const previous = eventsRef.current.find(e => e.id === id) || events.find(e => e.id === id);
     if (!previous) return;
 
     pendingDeletedEventIdsRef.current.add(id);
@@ -2712,7 +2660,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         recentlyDeletedEventsRef.current.set(id, Date.now() + DELETE_GRACE_MS);
         setSupabaseStatus('connected');
         setSupabaseMessage(`تم حذف الفعالية "${previous.title}" نهائياً ✓`);
-        notifyEventsAction('success', `تم حذف "${previous.title}" بنجاح ✓`);
+        notifyEventsAction('success', `تم حذف "${previous.title}" نهائياً بنجاح ✓`);
         setLastEventsSyncAt(
           new Date().toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
         );
@@ -3609,7 +3557,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deleteBranchSlotPhoto = (slotId: string, photoUrlToRemove?: string) => {
     const today = new Date().toISOString().split('T')[0];
-    const existing = branchSlots.find(s => s.id === slotId);
+    const previousSlots = branchSlotsRef.current;
+    const existing = previousSlots.find(s => s.id === slotId);
     if (!existing) return;
 
     const existingPhotos = Array.isArray(existing.photos) ? existing.photos : [];
@@ -3634,11 +3583,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       photos: nextPhotos,
       lastUpdated: today
     };
-    setBranchSlots(prev => prev.map(s => (s.id === slotId ? updated : s)));
-    upsertBranchSlotToSupabase(updated, branches).then(ok => {
+    const nextSlots = previousSlots.map(s => (s.id === slotId ? updated : s));
+    branchSlotsRef.current = nextSlots;
+    setBranchSlots(nextSlots);
+    safeSetLocalStorage('tay_group_v2_branch_slots', nextSlots);
+
+    upsertBranchSlotToSupabase(updated, branchesRef.current).then(ok => {
       if (ok) {
         setSupabaseStatus('connected');
         setSupabaseMessage(`تم مسح الصورة من المكان الإعلاني "${updated.slotNumberOrName}" وتحديث Supabase ✓`);
+        notifyEventsAction('success', `تم مسح الصورة من "${updated.slotNumberOrName}" بنجاح ✓`);
+      } else {
+        branchSlotsRef.current = previousSlots;
+        setBranchSlots(previousSlots);
+        safeSetLocalStorage('tay_group_v2_branch_slots', previousSlots);
+        notifyEventsAction('error', 'تعذر مسح الصورة من السحابة. يرجى المحاولة مرة أخرى.');
       }
     });
   };
@@ -3803,12 +3762,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   ): Promise<{ success: boolean; cloudCleared: boolean; message: string }> => {
     setIsSyncingToCloud(true);
     try {
-      const cleanedUsersBase = users.filter(u => !DEMO_SEED_USER_IDS.has(u.id));
-      const hasAdmin = cleanedUsersBase.some(u => u.role === 'system_admin' && u.isActive);
-      const cleanedUsers =
-        cleanedUsersBase.length > 0 && hasAdmin
-          ? cleanedUsersBase
-          : [...buildDefaultSeedUsers(branches), ...cleanedUsersBase.filter(u => u.id !== 'usr-admin-001')];
+      const cleanedUsers = users.filter(u => !DEMO_SEED_USER_IDS.has(u.id));
 
       companiesRef.current = [];
       eventsRef.current = [];
@@ -3854,8 +3808,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           branches: includeBranches ? [] : branches,
           inspectionTemplates,
           availableClasses,
-          spaceCategories,
-          systemUsers: cleanedUsers
+          spaceCategories
         });
         cloudCleared = cloudRes.success;
         if (cloudRes.success) {
@@ -3997,6 +3950,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       {children}
     </AppContext.Provider>
   );
+};
+
+export const useOptionalApp = (): AppContextType | null => {
+  return useContext(AppContext) ?? null;
 };
 
 export const useApp = () => {

@@ -222,10 +222,9 @@ CREATE TABLE IF NOT EXISTS public.branches (
 
 ALTER TABLE public.branches ENABLE ROW LEVEL SECURITY;
 CREATE POLICY "Allow public read on branches" ON public.branches FOR SELECT TO anon, authenticated USING (true);
-CREATE POLICY "Allow public insert on branches" ON public.branches FOR INSERT TO anon, authenticated WITH CHECK (true);
-CREATE POLICY "Allow public update on branches" ON public.branches FOR UPDATE TO anon, authenticated USING (true) WITH CHECK (true);
-CREATE POLICY "Allow public delete on branches" ON public.branches FOR DELETE TO anon, authenticated USING (true);
-GRANT ALL ON TABLE public.branches TO anon, authenticated, service_role;
+REVOKE INSERT, UPDATE, DELETE ON TABLE public.branches FROM anon;
+GRANT SELECT ON TABLE public.branches TO anon;
+GRANT ALL ON TABLE public.branches TO authenticated, service_role;
 
 -- 2. جدول الشركات المعلنة والمتعاقدة
 CREATE TABLE partner_companies (

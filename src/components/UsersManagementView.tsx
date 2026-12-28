@@ -24,7 +24,9 @@ import {
   Check,
   Sparkles,
   Building2,
-  SlidersHorizontal
+  SlidersHorizontal,
+  Eye,
+  EyeOff
 } from 'lucide-react';
 
 const PERMISSION_LABELS: { key: keyof UserPermissions; label: string; desc: string }[] = [
@@ -118,10 +120,15 @@ export const UsersManagementView: React.FC = () => {
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingUser, setEditingUser] = useState<SystemUser | null>(null);
 
+  const [isGenerateBranchesModalOpen, setIsGenerateBranchesModalOpen] = useState(false);
+  const [branchInitialPassword, setBranchInitialPassword] = useState('');
+  const [showBranchPassword, setShowBranchPassword] = useState(false);
+
   const [formName, setFormName] = useState('');
   const [formEmployeeCode, setFormEmployeeCode] = useState('');
   const [formPhone, setFormPhone] = useState('');
-  const [formPassword, setFormPassword] = useState('123456');
+  const [formPassword, setFormPassword] = useState('');
+  const [showFormPassword, setShowFormPassword] = useState(false);
   const [formRole, setFormRole] = useState<UserRole>('admin_staff');
   const [formJobTitle, setFormJobTitle] = useState('');
   const [formIsActive, setFormIsActive] = useState(true);
@@ -145,7 +152,8 @@ export const UsersManagementView: React.FC = () => {
     setFormRole(presetRole);
     setFormPermissions(getDefaultPermissionsForRole(presetRole));
     setFormIsActive(true);
-    setFormPassword('123456');
+    setFormPassword('');
+    setShowFormPassword(false);
     setFormName('');
     setFormPhone('');
     setFormNotes('');
@@ -175,7 +183,8 @@ export const UsersManagementView: React.FC = () => {
     setFormName(user.name);
     setFormEmployeeCode(user.employeeCode);
     setFormPhone(user.phone);
-    setFormPassword(user.password);
+    setFormPassword('');
+    setShowFormPassword(false);
     setFormRole(user.role);
     setFormJobTitle(user.jobTitle);
     setFormIsActive(user.isActive);
@@ -214,20 +223,28 @@ export const UsersManagementView: React.FC = () => {
     }
   };
 
-  const handleSaveUser = (e: React.FormEvent) => {
+  const handleSaveUser = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!formName.trim() || !formEmployeeCode.trim() || !formPassword.trim()) {
+    const cleanPass = formPassword.trim();
+    if (!formName.trim() || !formEmployeeCode.trim() || (!editingUser && !cleanPass)) {
       showToast('يرجى إدخال اسم المستخدم والكود الوظيفي وكلمة المرور');
+      return;
+    }
+    if (!editingUser && cleanPass.length < 6) {
+      showToast('يجب ألا تقل كلمة المرور عن 6 أحرف أو أرقام');
+      return;
+    }
+    if (editingUser && cleanPass && cleanPass.length < 6) {
+      showToast('يجب ألا تقل كلمة المرور الجديدة عن 6 أحرف أو أرقام');
       return;
     }
 
     const selectedBranch = branches.find(b => b.id === formBranchId);
 
-    const payload: Omit<SystemUser, 'id' | 'createdAt'> = {
+    const basePayload = {
       name: formName.trim(),
       employeeCode: formEmployeeCode.trim(),
       phone: formPhone.trim() || '01000000000',
-      password: formPassword.trim(),
       role: formRole,
       jobTitle: formJobTitle.trim() || ROLE_LABELS_AR[formRole],
       isActive: formIsActive,
@@ -241,20 +258,41 @@ export const UsersManagementView: React.FC = () => {
     };
 
     if (editingUser) {
-      updateUser(editingUser.id, payload);
-      showToast(`تم تحديث بيانات وصلاحيات "${payload.name}" بنجاح ✓`);
+      const updatePayload: Partial<SystemUser> = cleanPass
+        ? { ...basePayload, password: cleanPass }
+        : basePayload;
+      await updateUser(editingUser.id, updatePayload);
+      showToast(`تم تحديث بيانات وصلاحيات "${basePayload.name}" بنجاح ✓`);
     } else {
-      addUser(payload);
-      showToast(`تم إضافة المستخدم الجديد "${payload.name}" (${payload.employeeCode}) بنجاح ✓`);
+      await addUser({
+        ...basePayload,
+        password: cleanPass
+      });
+      showToast(`تم إضافة المستخدم الجديد "${basePayload.name}" (${basePayload.employeeCode}) بنجاح ✓`);
     }
 
+    setFormPassword('');
     setIsModalOpen(false);
   };
 
-  const handleGenerateBranches = () => {
-    const count = generateAllBranchAccounts();
+  const handleOpenGenerateBranches = () => {
+    setBranchInitialPassword('');
+    setShowBranchPassword(false);
+    setIsGenerateBranchesModalOpen(true);
+  };
+
+  const handleConfirmGenerateBranches = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanPass = branchInitialPassword.trim();
+    if (cleanPass.length < 8) {
+      showToast('يجب أن تكون كلمة المرور الأولية للفروع 8 أحرف على الأقل');
+      return;
+    }
+    const count = await generateAllBranchAccounts(cleanPass);
+    setBranchInitialPassword('');
+    setIsGenerateBranchesModalOpen(false);
     if (count > 0) {
-      showToast(`تم توليد ${count} حساب فرع جديد لكافة فروع طاي جروب بكلمة مرور موحدة (123456) ✓`);
+      showToast(`تم توليد ${count} حساب فرع جديد لكافة فروع طاي جروب بنجاح ✓`);
     } else {
       showToast('جميع الفروع المسجلة لديها حسابات فعالة بالفعل ✓');
     }
@@ -324,7 +362,7 @@ export const UsersManagementView: React.FC = () => {
         <div className="flex flex-wrap items-center gap-2.5">
           <button
             type="button"
-            onClick={handleGenerateBranches}
+            onClick={handleOpenGenerateBranches}
             className="px-3.5 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-900 border border-emerald-200 text-xs font-extrabold flex items-center gap-1.5 transition-colors cursor-pointer"
           >
             <Store className="w-4 h-4 text-emerald-600" />
@@ -456,7 +494,7 @@ export const UsersManagementView: React.FC = () => {
               <tr>
                 <th className="py-3.5 px-4">المستخدم والمسمى</th>
                 <th className="py-3.5 px-4">الدور الوظيفي</th>
-                <th className="py-3.5 px-4">بيانات الدخول (الكود / الموبايل / كلمة المرور)</th>
+                <th className="py-3.5 px-4">بيانات الدخول (الكود / الموبايل)</th>
                 <th className="py-3.5 px-4">الارتباط (الفرع / الشركة)</th>
                 <th className="py-3.5 px-4">ملخص الصلاحيات النشطة</th>
                 <th className="py-3.5 px-4">حالة الحساب</th>
@@ -504,8 +542,8 @@ export const UsersManagementView: React.FC = () => {
                         <span>
                           الموبايل: <strong className="text-slate-800">{user.phone}</strong>
                         </span>
-                        <span>
-                          كلمة المرور: <strong className="text-emerald-700">{user.password}</strong>
+                        <span className="font-sans text-[11px] text-emerald-700 font-bold">
+                          كلمة المرور: محمية ومشفرة
                         </span>
                       </div>
                     </td>
@@ -744,15 +782,28 @@ export const UsersManagementView: React.FC = () => {
                 </div>
 
                 <div>
-                  <label className="block font-bold text-slate-700 mb-1">كلمة المرور *</label>
-                  <input
-                    type="text"
-                    value={formPassword}
-                    onChange={(e) => setFormPassword(e.target.value)}
-                    placeholder="كلمة المرور"
-                    className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl font-mono"
-                    required
-                  />
+                  <label className="block font-bold text-slate-700 mb-1">
+                    {editingUser ? 'كلمة مرور جديدة (اتركه فارغاً للإبقاء على الحالية)' : 'كلمة المرور *'}
+                  </label>
+                  <div className="relative">
+                    <input
+                      type={showFormPassword ? 'text' : 'password'}
+                      value={formPassword}
+                      onChange={(e) => setFormPassword(e.target.value)}
+                      placeholder={editingUser ? 'أدخل كلمة مرور جديدة فقط عند التغيير' : '6 أحرف أو أرقام على الأقل'}
+                      className="w-full px-3 pl-9 py-2 bg-white border border-slate-300 rounded-xl font-mono"
+                      required={!editingUser}
+                      autoComplete="new-password"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowFormPassword(prev => !prev)}
+                      className="absolute left-2.5 top-2 text-slate-400 hover:text-slate-600 p-0.5"
+                      title={showFormPassword ? 'إخفاء كلمة المرور' : 'إظهار كلمة المرور'}
+                    >
+                      {showFormPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
                 </div>
 
                 <div className="flex items-center pt-5">
@@ -889,6 +940,71 @@ export const UsersManagementView: React.FC = () => {
                   className="px-5 py-2 rounded-xl bg-gradient-to-r from-orange-600 to-amber-600 hover:from-orange-700 hover:to-amber-700 text-white font-extrabold shadow-sm cursor-pointer"
                 >
                   {editingUser ? 'حفظ التعديلات والصلاحيات' : 'إنشاء الحساب وتفعيله'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* نافذة تحديد كلمة المرور الأولية عند توليد حسابات الفروع */}
+      {isGenerateBranchesModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl shadow-2xl border border-slate-200 max-w-md w-full p-6">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-200">
+              <div className="flex items-center gap-2">
+                <Lock className="w-5 h-5 text-emerald-700" />
+                <h3 className="text-sm font-black text-slate-900">
+                  تعيين كلمة مرور مؤقتة لحسابات الفروع
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsGenerateBranchesModalOpen(false)}
+                className="p-1 text-slate-400 hover:text-slate-700 rounded-lg"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleConfirmGenerateBranches} className="mt-4 space-y-4 text-xs">
+              <p className="text-slate-600 leading-relaxed">
+                سيتم إنشاء حسابات للفروع التي لا تملك حساباً بعد. أدخل كلمة مرور أولية قوية (8 أحرف على الأقل) ليتم تشفيرها وحفظها لكل فرع:
+              </p>
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">كلمة المرور الأولية *</label>
+                <div className="relative">
+                  <input
+                    type={showBranchPassword ? 'text' : 'password'}
+                    value={branchInitialPassword}
+                    onChange={(e) => setBranchInitialPassword(e.target.value)}
+                    placeholder="8 أحرف أو أرقام على الأقل"
+                    className="w-full px-3 pl-9 py-2 bg-slate-50 border border-slate-300 rounded-xl font-mono"
+                    required
+                    minLength={8}
+                    autoComplete="new-password"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowBranchPassword(prev => !prev)}
+                    className="absolute left-2.5 top-2 text-slate-400 hover:text-slate-600 p-0.5"
+                  >
+                    {showBranchPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setIsGenerateBranchesModalOpen(false)}
+                  className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold"
+                >
+                  إلغاء
+                </button>
+                <button
+                  type="submit"
+                  className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold cursor-pointer"
+                >
+                  إنشاء حسابات الفروع
                 </button>
               </div>
             </form>

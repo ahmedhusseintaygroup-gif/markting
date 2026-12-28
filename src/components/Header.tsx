@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { useApp, AppTab, ROLE_LABELS_AR } from '../context/AppContext';
+import { useApp, AppTab } from '../context/AppContext';
 import { 
   Menu, 
   Search, 
@@ -15,11 +15,7 @@ import {
   X,
   UploadCloud,
   RefreshCw,
-  CheckCircle2,
-  Trash2,
-  AlertTriangle,
-  Users,
-  LogOut
+  CheckCircle2
 } from 'lucide-react';
 
 interface HeaderProps {
@@ -39,15 +35,11 @@ export const Header: React.FC<HeaderProps> = ({
     setSelectedBranchId, 
     syncAllToSupabase, 
     isSyncingToCloud,
-    clearAllDemoData,
-    currentUser,
-    logout
+    currentUser
   } = useApp();
   const [searchQuery, setSearchQuery] = useState('');
   const [showSearchResults, setShowSearchResults] = useState(false);
   const [showAlertsPopover, setShowAlertsPopover] = useState(false);
-  const [showClearConfirmModal, setShowClearConfirmModal] = useState(false);
-  const [isClearingData, setIsClearingData] = useState(false);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
 
   const handleGlobalSync = async () => {
@@ -346,117 +338,10 @@ export const Header: React.FC<HeaderProps> = ({
               </>
             )}
 
-            {currentUser?.permissions.canManageUsers && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => setShowClearConfirmModal(true)}
-                  className="hidden lg:flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-bold rounded-xl transition-colors border bg-red-50 text-red-800 border-red-200 hover:bg-red-100 cursor-pointer"
-                  title="مسح وتصفير كافة البيانات المؤقتة والتجريبية من الجهاز والسحابة"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  <span>مسح البيانات المؤقتة</span>
-                </button>
-                <button
-                  onClick={() => setActiveTab('users')}
-                  className={`hidden md:flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold rounded-xl transition-colors border cursor-pointer ${
-                    activeTab === 'users'
-                      ? 'bg-rose-600 text-white border-rose-600'
-                      : 'bg-rose-50 text-rose-900 border-rose-200 hover:bg-rose-100'
-                  }`}
-                  title="إدارة المستخدمين والصلاحيات"
-                >
-                  <Users className="w-3.5 h-3.5" />
-                  <span>إدارة المستخدمين</span>
-                </button>
-              </>
-            )}
-
-            {/* شارة المستخدم الحالي وزر الخروج السريع */}
-            {currentUser && (
-              <div className="flex items-center gap-1.5 bg-slate-100 border border-slate-200 rounded-xl p-1 sm:px-2.5 sm:py-1 text-xs shrink-0">
-                <div className="hidden xl:flex flex-col text-right">
-                  <span className="font-extrabold text-slate-900 text-[11px] leading-tight">
-                    {currentUser.name}
-                  </span>
-                  <span className="text-[10px] font-bold text-orange-700 leading-tight">
-                    {ROLE_LABELS_AR[currentUser.role]} ({currentUser.employeeCode})
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  onClick={logout}
-                  className="p-1.5 sm:px-2 sm:py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold text-[11px] flex items-center gap-1 cursor-pointer"
-                  title="تسجيل الخروج أو تبديل الحساب"
-                  aria-label="تسجيل الخروج"
-                >
-                  <LogOut className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
-                  <span className="hidden sm:inline">خروج / تبديل</span>
-                </button>
-              </div>
-            )}
-
           </div>
 
         </div>
       </div>
-
-      {/* نافذة تأكيد مسح البيانات التجريبية */}
-      {showClearConfirmModal && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 max-w-md w-full p-6 text-xs space-y-4">
-            <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-xl bg-red-100 text-red-700 flex items-center justify-center shrink-0">
-                <AlertTriangle className="w-5 h-5" />
-              </div>
-              <div>
-                <h3 className="text-sm font-bold text-slate-900">مسح وتصفير كافة البيانات التجريبية</h3>
-                <p className="text-[11px] text-slate-500 mt-0.5">تصفير عقود الرعاة، الفعاليات، البروموترز، وتقارير التفتيش</p>
-              </div>
-            </div>
-
-            <p className="text-slate-600 bg-red-50/60 p-3 rounded-xl border border-red-100 leading-relaxed">
-              سيتم مسح جميع السجلات المؤقتة والتجريبية من الجهاز ومن سحابة Supabase (الشركات، المساحات المصورة، الحجوزات، الفعاليات، جداول وحضور البروموترز، تقارير التفتيش والميدان، والحسابات التجريبية المؤقتة) وإعادة التطبيق إلى حالته النظيفة تماماً.
-              <br />
-              <strong className="text-slate-900 block mt-1">ملاحظة: سيتم الحفاظ على شبكة الـ 75 فرعاً الرسمية لمجموعة صيدليات طاي وقوالب اشتراطات هيئة الدواء وأسعار الكلاسات وحساب مدير النظام وأي حسابات مضافة يدوياً.</strong>
-            </p>
-
-            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
-              <button
-                type="button"
-                disabled={isClearingData}
-                onClick={() => setShowClearConfirmModal(false)}
-                className="px-4 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors disabled:opacity-50"
-              >
-                إلغاء
-              </button>
-              <button
-                type="button"
-                disabled={isClearingData}
-                onClick={async () => {
-                  setIsClearingData(true);
-                  try {
-                    const res = await clearAllDemoData(false);
-                    setShowClearConfirmModal(false);
-                    setSyncNotice(res.message);
-                    setTimeout(() => setSyncNotice(null), 5500);
-                  } finally {
-                    setIsClearingData(false);
-                  }
-                }}
-                className="px-4 py-2 text-xs font-bold text-white bg-red-600 hover:bg-red-700 rounded-xl transition-colors shadow-sm flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
-              >
-                {isClearingData ? (
-                  <RefreshCw className="w-4 h-4 animate-spin" />
-                ) : (
-                  <Trash2 className="w-4 h-4" />
-                )}
-                <span>{isClearingData ? 'جاري المسح...' : 'نعم، امسح كل البيانات المؤقتة'}</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
 
       {syncNotice && (
         <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 bg-slate-950 text-white px-5 py-3 rounded-2xl shadow-2xl border border-emerald-500/40 flex items-center gap-3 text-xs font-bold">

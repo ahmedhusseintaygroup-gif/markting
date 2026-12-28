@@ -1,6 +1,17 @@
-import React, { useState, useEffect, useMemo } from 'react';
-import { useApp } from '../context/AppContext';
-import { extractBranchCodeFromId } from '../lib/supabase';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import { useOptionalApp } from '../context/AppContext';
+import { usePublicPortalData } from '../hooks/usePublicPortalData';
+import {
+  DEFAULT_AVAILABLE_CLASSES,
+  defaultSpaceCategories,
+  getSpacePriceForClassFromCategories
+} from '../lib/spacePricing';
+import {
+  extractBranchCodeFromId,
+  uploadImageToSupabase,
+  submitExternalPortalBookingViaRpc,
+  ExternalPortalBookingRpcInput
+} from '../lib/supabase';
 import { Branch, BranchSpaceSlot } from '../types';
 import { PhotoRenderer } from './PhotoRenderer';
 import {
@@ -82,21 +93,28 @@ export const CompanyPortal: React.FC<CompanyPortalProps> = ({
   isExternalStandalone = false,
   onBackToAdmin
 }) => {
-  const {
-    branches,
-    companies,
-    bookings,
-    branchSlots,
-    spaceCategories,
-    availableClasses,
-    addCompany,
-    updateCompany,
-    addBooking,
-    addEvent,
-    uploadPhoto,
-    getSpacePriceForClass,
-    currentUser
-  } = useApp();
+  const appCtx = useOptionalApp();
+  const useStandaloneData = isExternalStandalone || !appCtx;
+  const publicData = usePublicPortalData(useStandaloneData);
+
+  const branches = useStandaloneData ? publicData.branches : appCtx!.branches;
+  const companies = useStandaloneData ? [] : appCtx!.companies;
+  const bookings = useStandaloneData ? [] : appCtx!.bookings;
+  const branchSlots = useStandaloneData ? [] : appCtx!.branchSlots;
+  const spaceCategories = useStandaloneData ? defaultSpaceCategories : appCtx!.spaceCategories;
+  const availableClasses = useStandaloneData ? DEFAULT_AVAILABLE_CLASSES : appCtx!.availableClasses;
+  const currentUser = useStandaloneData ? null : appCtx!.currentUser;
+  const uploadPhoto = appCtx ? appCtx.uploadPhoto : uploadImageToSupabase;
+
+  const getSpacePriceForClass = useCallback(
+    (spaceNameOrId: string, classTier?: string): number => {
+      if (!useStandaloneData && appCtx) {
+        return appCtx.getSpacePriceForClass(spaceNameOrId, classTier);
+      }
+      return getSpacePriceForClassFromCategories(spaceNameOrId, classTier, defaultSpaceCategories);
+    },
+    [useStandaloneData, appCtx]
+  );
 
   // الصفحة الحالية: الصفحة 1 (تسجيل بيانات الشركة) | الصفحة 2 (اختيار الفروع والكلاسات وتحديد الواجهات والأماكن وإرسال)
   const [activePage, setActivePage] = useState<1 | 2>(1);
@@ -155,6 +173,8 @@ export const CompanyPortal: React.FC<CompanyPortalProps> = ({
   const [campaignNotes, setCampaignNotes] = useState<string>('');
   const [uploadedArtwork, setUploadedArtwork] = useState<string | null>(null);
   const [isUploadingArtwork, setIsUploadingArtwork] = useState<boolean>(false);
+  const [isSubmittingRequest, setIsSubmittingRequest] = useState<boolean>(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
 
   // نتيجة الإرسال النهائي
   const [submittedReceipt, setSubmittedReceipt] = useState<{
@@ -461,6 +481,23 @@ export const CompanyPortal: React.FC<CompanyPortalProps> = ({
     }
 
     const branchCode = branch.code.toUpperCase();
+
+    if (useStandaloneData) {
+      const hasPublicBookedSlot = publicData.spaceBusyRanges.some(r => {
+        const bCode = extractBranchCodeFromId(r.branchId);
+        const sameBranch =
+          r.branchId === branch.id ||
+          (bCode && bCode.toUpperCase() === branchCode);
+        if (!sameBranch) return false;
+        const overlaps = isDateRangeOverlapping(startDate, endDate, r.startDate, r.endDate);
+        if (!overlaps) return false;
+        if (r.spaceId && r.spaceId === slot.id) return true;
+        const mappedType = mapPortalSpaceToSlotType(r.spaceType);
+        return mappedType === slot.slotType;
+      });
+      return !hasPublicBookedSlot;
+    }
+
     const hasApprovedBookingForSlot = bookings.some(b => {
       const isApproved = b.status === 'active' || b.status === 'confirmed';
       if (!isApproved) return false;
@@ -486,6 +523,30 @@ export const CompanyPortal: React.FC<CompanyPortalProps> = ({
   // التحقق مما إذا كان الفرع قد تم اعتماد عقده في الفترة المختارة
   const isBranchContractApproved = (branch: Branch): boolean => {
     const branchCode = branch.code.toUpperCase();
+
+    if (useStandaloneData) {
+      const hasPublicSpaceBooking = publicData.spaceBusyRanges.some(r => {
+        const bCode = extractBranchCodeFromId(r.branchId);
+        const sameBranch =
+          r.branchId === branch.id ||
+          (bCode && bCode.toUpperCase() === branchCode);
+        if (!sameBranch) return false;
+        const overlaps = isDateRangeOverlapping(startDate, endDate, r.startDate, r.endDate);
+        if (!overlaps) return false;
+        return isSameSpaceCategory(r.spaceType, primarySpaceType);
+      });
+      if (hasPublicSpaceBooking) return true;
+
+      const targetSlotType = mapPortalSpaceToSlotType(primarySpaceType);
+      if (targetSlotType) {
+        const branchAllSlots = getSlotsForBranch(branch).filter(s => s.slotType === targetSlotType);
+        if (branchAllSlots.length > 0) {
+          const vacantMatchingSlots = branchAllSlots.filter(s => isSlotVacantInPeriod(s, branch));
+          if (vacantMatchingSlots.length === 0) return true;
+        }
+      }
+      return false;
+    }
 
     const hasApprovedBooking = bookings.some(b => {
       const isApproved = b.status === 'active' || b.status === 'confirmed';
@@ -523,7 +584,7 @@ export const CompanyPortal: React.FC<CompanyPortalProps> = ({
   // الفروع التي تم اعتماد عقودها ويتم إخفاؤها تلقائياً
   const approvedContractBranches = useMemo(() => {
     return branches.filter(b => isBranchContractApproved(b));
-  }, [branches, bookings, branchSlots, primarySpaceType, startDate, endDate]);
+  }, [branches, bookings, branchSlots, primarySpaceType, startDate, endDate, useStandaloneData, publicData.spaceBusyRanges]);
 
   // الفروع المتاحة والشاغرة فقط
   const uncontractedBranches = useMemo(() => {
@@ -585,7 +646,7 @@ export const CompanyPortal: React.FC<CompanyPortalProps> = ({
       }
     }
     return list;
-  }, [availableBranches, branchSlots, bookings, startDate, endDate, vacantGalleryTypeFilter]);
+  }, [availableBranches, branchSlots, bookings, startDate, endDate, vacantGalleryTypeFilter, useStandaloneData, publicData.spaceBusyRanges]);
 
   const toggleBranch = (branchId: string) => {
     setSelectedBranchIds(prev =>
@@ -683,42 +744,17 @@ export const CompanyPortal: React.FC<CompanyPortalProps> = ({
   };
 
   // إرسال طلب الإيجار والتعاقد النهائي (حفظ بيانات الشركة والإيميلات المعتمدة + تسجيل حجوزات الفروع والواجهات)
-  const handleSubmitRentalRequest = (e: React.FormEvent) => {
+  const handleSubmitRentalRequest = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (selectedBranchIds.length === 0 || selectedSpaceTitles.length === 0) return;
+    if (isSubmittingRequest || selectedBranchIds.length === 0 || selectedSpaceTitles.length === 0) return;
+    setSubmitError(null);
 
     const cleanEmails = approvedEmails.map(em => em.trim()).filter(Boolean);
     const primaryEmail = cleanEmails[0] || 'partner@taygroup.com';
     const normalizedCompanyName = (companyName || 'شركة شريكة متعاقدة').trim();
+    const bookedYearStr = (startDate || '').split('-')[0] || String(new Date().getFullYear());
+    const generatedReqNumber = `TAY-REQ-${bookedYearStr}-${Math.floor(100000 + Math.random() * 900000)}`;
 
-    // 1. تسجيل أو تحديث بيانات الشركة والإيميلات المعتمدة في قاعدة البيانات
-    let companyRecord = companies.find(
-      c => c.name.trim().toLowerCase() === normalizedCompanyName.toLowerCase()
-    );
-
-    if (!companyRecord) {
-      companyRecord = addCompany({
-        name: normalizedCompanyName,
-        brandCategory: brandCategory || 'شريك معلن عبر البوابة',
-        contactPerson: contactPerson.trim() || 'مسؤول التعاقدات',
-        phone: phone.trim() || '01000000000',
-        email: primaryEmail,
-        approvedEmails: cleanEmails,
-        logoColor: 'orange',
-        notes: `الإيميلات المعتمدة: ${cleanEmails.join(' , ')}`
-      });
-    } else {
-      updateCompany(companyRecord.id, {
-        contactPerson: contactPerson.trim() || companyRecord.contactPerson,
-        phone: phone.trim() || companyRecord.phone,
-        email: primaryEmail,
-        approvedEmails: cleanEmails,
-        notes: `الإيميلات المعتمدة: ${cleanEmails.join(' , ')}`
-      });
-    }
-
-    // 2. إنشاء طلبات إيجار وحجز الواجهات والأماكن في الفروع المختارة
-    let createdCount = 0;
     const selectedBranchesDetails: Array<{
       id: string;
       code: string;
@@ -726,6 +762,8 @@ export const CompanyPortal: React.FC<CompanyPortalProps> = ({
       classTier: string;
       governorate: string;
     }> = [];
+
+    const rpcItems: ExternalPortalBookingRpcInput['items'] = [];
 
     selectedBranchIds.forEach((bId, bIdx) => {
       const b = branches.find(branch => branch.id === bId);
@@ -755,64 +793,150 @@ export const CompanyPortal: React.FC<CompanyPortalProps> = ({
         const chosenSlotId =
           selectedSlotByBranch[b.id] || `sp-portal-${Date.now()}-${bIdx}-${sIdx}`;
 
-        addBooking({
-          companyId: companyRecord!.id,
-          companyName: companyRecord!.name,
+        rpcItems.push({
           branchId: b.id,
           branchName: b.name,
+          branchClass: b.classTier,
           spaceId: chosenSlotId,
           spaceType: spaceTitle,
-          startDate: startDate,
-          endDate: endDate,
           agreedPrice: singleAgreedPrice,
-          status: 'pending_approval',
-          bookingSource: 'company_portal',
-          notes: `حجز عبر اللينك الخارجي للشركات | الكلاس: ${b.classTier} | المسئول: ${contactPerson} (${phone}) | الإيميلات المعتمدة: ${cleanEmails.join(', ')}${campaignNotes ? ` | ملاحظات: ${campaignNotes}` : ''}`,
-          artworkUrl: uploadedArtwork || undefined
+          includeIndoorEvent: spaceTitle.includes('Indoor'),
+          includeOutdoorEvent: spaceTitle.includes('Outdoor')
         });
-        createdCount++;
-
-        // إذا شمل الاختيار إيفينت داخلي أو جناح خارجي، ندرجه في جدول الإيفينتات أيضاً
-        if (spaceTitle.includes('Indoor') || spaceTitle.includes('Outdoor')) {
-          const isIndoor = spaceTitle.includes('Indoor');
-          const targetMonth = Number((startDate || '2026-11-01').split('-')[1]) || 11;
-          addEvent({
-            title: `${isIndoor ? 'إيفينت Indoor ترويجي' : 'حملة خارجية Outdoor'} - ${companyRecord!.name}`,
-            scope: isIndoor ? 'internal_branch' : 'outdoor_campaign',
-            eventType: isIndoor ? 'indoor_campaign' : 'outdoor_convoy',
-            branchId: b.id,
-            branchName: b.name,
-            companyId: companyRecord!.id,
-            companyName: companyRecord!.name,
-            startDate: startDate,
-            endDate: endDate,
-            promoterCount: 2,
-            targetSalesRevenue: 95000,
-            actualSalesRevenue: 0,
-            status: 'scheduled',
-            bookingSubmittedDate: todayStr,
-            targetMonth,
-            isBookedFromDay22Rule: true,
-            promotionalOfferTitle: isIndoor ? indoorOfferTitle : undefined,
-            discountPercentage: isIndoor ? Number(indoorDiscountPct) : undefined,
-            campaignType: isIndoor ? 'حجز شركة عبر اللينك الخارجي' : 'قافلة خارجية',
-            notes: `المسئول: ${contactPerson} (${phone}) | الإيميلات المعتمدة: ${cleanEmails.join(', ')}`,
-            promoters: [
-              {
-                id: `p-portal-${Date.now()}-${bIdx}`,
-                name: contactPerson || 'بروموتر الشركة المعتمد',
-                phone: phone || '01000000000',
-                status: 'scheduled',
-                salesAchieved: 0
-              }
-            ]
-          });
-        }
       });
     });
 
-    const bookedYearStr = (startDate || '').split('-')[0] || String(new Date().getFullYear());
-    const generatedReqNumber = `TAY-REQ-${bookedYearStr}-${Math.floor(1000 + Math.random() * 9000)}`;
+    // المسار المعزول للزوار الخارجيين (?portal=) بدون AppProvider عبر دالة RPC المعتمدة
+    if (useStandaloneData || !appCtx) {
+      setIsSubmittingRequest(true);
+      try {
+        const rpcRes = await submitExternalPortalBookingViaRpc({
+          requestNumber: generatedReqNumber,
+          companyName: normalizedCompanyName,
+          brandCategory: brandCategory || 'مستحضرات تجميل وعناية',
+          contactPerson: contactPerson.trim() || 'مسؤول التعاقدات',
+          phone: phone.trim(),
+          approvedEmails: cleanEmails,
+          startDate,
+          endDate,
+          artworkUrl: uploadedArtwork || undefined,
+          notes: campaignNotes.trim() || undefined,
+          discountPercent,
+          indoorOfferTitle,
+          indoorDiscountPct: Number(indoorDiscountPct),
+          items: rpcItems
+        });
+
+        if (!rpcRes.success) {
+          setSubmitError(
+            rpcRes.error ||
+              'عذراً، تعذر إرسال طلب إيجار المساحات في الوقت الحالي. يرجى المحاولة مرة أخرى بعد لحظات.'
+          );
+          return;
+        }
+
+        setSubmittedReceipt({
+          requestNumber: rpcRes.requestNumber || generatedReqNumber,
+          companyName: normalizedCompanyName,
+          contactPerson: contactPerson.trim(),
+          phone: phone.trim(),
+          approvedEmails: cleanEmails,
+          selectedSpaceTitles,
+          selectedBranches: selectedBranchesDetails,
+          startDate,
+          endDate,
+          durationDays,
+          totalEstimatedValue: finalPrice,
+          contractsCreatedCount: rpcItems.length
+        });
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      } finally {
+        setIsSubmittingRequest(false);
+      }
+      return;
+    }
+
+    // المسار الإداري الداخلي داخل لوحة الإدارة (مع AppProvider)
+    const { addCompany, updateCompany, addBooking, addEvent } = appCtx;
+    let companyRecord = companies.find(
+      c => c.name.trim().toLowerCase() === normalizedCompanyName.toLowerCase()
+    );
+
+    if (!companyRecord) {
+      companyRecord = addCompany({
+        name: normalizedCompanyName,
+        brandCategory: brandCategory || 'شريك معلن عبر البوابة',
+        contactPerson: contactPerson.trim() || 'مسؤول التعاقدات',
+        phone: phone.trim() || '01000000000',
+        email: primaryEmail,
+        approvedEmails: cleanEmails,
+        logoColor: 'orange',
+        notes: `الإيميلات المعتمدة: ${cleanEmails.join(' , ')}`
+      });
+    } else {
+      updateCompany(companyRecord.id, {
+        contactPerson: contactPerson.trim() || companyRecord.contactPerson,
+        phone: phone.trim() || companyRecord.phone,
+        email: primaryEmail,
+        approvedEmails: cleanEmails,
+        notes: `الإيميلات المعتمدة: ${cleanEmails.join(' , ')}`
+      });
+    }
+
+    rpcItems.forEach((item, idx) => {
+      addBooking({
+        companyId: companyRecord!.id,
+        companyName: companyRecord!.name,
+        branchId: item.branchId,
+        branchName: item.branchName,
+        spaceId: item.spaceId,
+        spaceType: item.spaceType,
+        startDate,
+        endDate,
+        agreedPrice: item.agreedPrice,
+        status: 'pending_approval',
+        bookingSource: 'company_portal',
+        notes: `حجز عبر البوابة الداخلية | الكلاس: ${item.branchClass} | المسئول: ${contactPerson} (${phone}) | الإيميلات المعتمدة: ${cleanEmails.join(', ')}${campaignNotes ? ` | ملاحظات: ${campaignNotes}` : ''}`,
+        artworkUrl: uploadedArtwork || undefined
+      });
+
+      if (item.includeIndoorEvent || item.includeOutdoorEvent) {
+        const isIndoor = item.includeIndoorEvent;
+        const targetMonth = Number((startDate || '2026-11-01').split('-')[1]) || 11;
+        addEvent({
+          title: `${isIndoor ? 'إيفينت Indoor ترويجي' : 'حملة خارجية Outdoor'} - ${companyRecord!.name}`,
+          scope: isIndoor ? 'internal_branch' : 'outdoor_campaign',
+          eventType: isIndoor ? 'indoor_campaign' : 'outdoor_convoy',
+          branchId: item.branchId,
+          branchName: item.branchName,
+          companyId: companyRecord!.id,
+          companyName: companyRecord!.name,
+          startDate,
+          endDate,
+          promoterCount: 2,
+          targetSalesRevenue: 95000,
+          actualSalesRevenue: 0,
+          status: 'scheduled',
+          bookingSubmittedDate: todayStr,
+          targetMonth,
+          isBookedFromDay22Rule: true,
+          promotionalOfferTitle: isIndoor ? indoorOfferTitle : undefined,
+          discountPercentage: isIndoor ? Number(indoorDiscountPct) : undefined,
+          campaignType: isIndoor ? 'حجز شركة عبر اللينك الخارجي' : 'قافلة خارجية',
+          notes: `المسئول: ${contactPerson} (${phone}) | الإيميلات المعتمدة: ${cleanEmails.join(', ')}`,
+          promoters: [
+            {
+              id: `p-portal-${Date.now()}-${idx}`,
+              name: contactPerson || 'بروموتر الشركة المعتمد',
+              phone: phone || '01000000000',
+              status: 'scheduled',
+              salesAchieved: 0
+            }
+          ]
+        });
+      }
+    });
+
     setSubmittedReceipt({
       requestNumber: generatedReqNumber,
       companyName: companyRecord.name,
@@ -825,7 +949,7 @@ export const CompanyPortal: React.FC<CompanyPortalProps> = ({
       endDate,
       durationDays,
       totalEstimatedValue: finalPrice,
-      contractsCreatedCount: createdCount
+      contractsCreatedCount: rpcItems.length
     });
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -839,7 +963,7 @@ export const CompanyPortal: React.FC<CompanyPortalProps> = ({
   const inspectingBranchVacantSlots = useMemo(() => {
     if (!inspectingBranch) return [];
     return getSlotsForBranch(inspectingBranch).filter(s => isSlotVacantInPeriod(s, inspectingBranch));
-  }, [inspectingBranch, branchSlots, bookings, startDate, endDate]);
+  }, [inspectingBranch, branchSlots, bookings, startDate, endDate, useStandaloneData, publicData.spaceBusyRanges]);
 
   return (
     <div className="space-y-6 max-w-6xl mx-auto">
@@ -2035,6 +2159,13 @@ export const CompanyPortal: React.FC<CompanyPortalProps> = ({
               </div>
             </div>
 
+            {submitError && (
+              <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-red-800 text-xs font-bold flex items-center gap-2">
+                <Ban className="w-4 h-4 text-red-600 shrink-0" />
+                <span>{submitError}</span>
+              </div>
+            )}
+
             {/* شريط الملخص النهائي وزر الإرسال */}
             <div className="bg-slate-900 text-white p-4 sm:p-5 rounded-2xl flex flex-col lg:flex-row lg:items-center justify-between gap-4 text-xs">
               <div className="space-y-1">
@@ -2073,15 +2204,24 @@ export const CompanyPortal: React.FC<CompanyPortalProps> = ({
                 </button>
                 <button
                   type="submit"
-                  disabled={selectedBranchIds.length === 0 || isUploadingArtwork}
+                  disabled={selectedBranchIds.length === 0 || isUploadingArtwork || isSubmittingRequest}
                   className="px-6 py-3 rounded-xl font-extrabold text-sm text-slate-950 bg-gradient-to-r from-amber-400 via-amber-300 to-emerald-400 hover:from-amber-300 hover:to-emerald-300 disabled:opacity-50 transition-all shadow-lg flex items-center gap-2 cursor-pointer"
                 >
-                  <Send className="w-4 h-4" />
-                  <span>
-                    {selectedBranchIds.length === 0
-                      ? 'اختر فرعاً واحداً على الأقل للإرسال'
-                      : 'إرسال طلب الإيجار والتعاقد الآن'}
-                  </span>
+                  {isSubmittingRequest ? (
+                    <>
+                      <RefreshCw className="w-4 h-4 animate-spin" />
+                      <span>جاري إرسال الطلب...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Send className="w-4 h-4" />
+                      <span>
+                        {selectedBranchIds.length === 0
+                          ? 'اختر فرعاً واحداً على الأقل للإرسال'
+                          : 'إرسال طلب الإيجار والتعاقد الآن'}
+                      </span>
+                    </>
+                  )}
                 </button>
               </div>
             </div>

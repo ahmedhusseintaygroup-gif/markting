@@ -274,9 +274,7 @@ const formatSupabaseWriteError = (err: { message?: string; code?: string; status
 
 /**
  * الجلب الذكي (Smart Fetch):
- * يستخدم مسار البروكسي (/supabase-api) المزود بمفتاح الخدمة الكامل للكتابة والقراءة ورفع الصور.
- * لا يُعطّل البروكسي بشكل دائم أبداً: فقط يعيد المحاولة مرة واحدة عند أخطاء الشبكة/5xx،
- * ولا يستخدم مهلة قصيرة (30 ثانية) إلا إذا ردّ الخادم بصفحة 404 HTML (استضافة ثابتة بدون سيرفر).
+ * يوجه طلبات قاعدة البيانات مباشرة عبر صلاحيات RLS أو RPC المعتمدة بعد إغلاق البروكسي الوسيط غير المصادق.
  */
 export const smartSupabaseFetch: typeof fetch = async (input, init) => {
   const rawUrl =
@@ -375,7 +373,9 @@ export const getSupabaseClient = (): SupabaseClient | null => {
     cachedClient = createClient(targetUrl, safeKey, {
       auth: {
         persistSession: false,
-        autoRefreshToken: false
+        autoRefreshToken: false,
+        detectSessionInUrl: false,
+        storageKey: 'tay-group-supabase-main-auth'
       },
       global: {
         fetch: smartSupabaseFetch
@@ -408,7 +408,9 @@ export const getSupabaseRealtimeClient = (): SupabaseClient | null => {
     cachedRealtimeClient = createClient(directUrl, safeKey, {
       auth: {
         persistSession: false,
-        autoRefreshToken: false
+        autoRefreshToken: false,
+        detectSessionInUrl: false,
+        storageKey: 'tay-group-supabase-realtime-auth'
       },
       realtime: {
         params: {
@@ -1703,23 +1705,62 @@ export const deleteEventDetailedFromSupabase = async (
 ): Promise<{ success: boolean; error?: string }> => {
   const client = getSupabaseClient();
   if (!client) return { success: false, error: 'الخدمة غير متاحة حالياً. يرجى المحاولة بعد لحظات.' };
+
   try {
+    // التأكد من جاهزية الخادم الوسيط قبل الحذف حتى لا يرجع رد 204 صامت بدون حذف فعلي بسبب RLS
+    if (typeof window !== 'undefined') {
+      let ready = await checkCloudProxyReady();
+      if (!ready) {
+        ready = await checkCloudProxyReady(true);
+      }
+      if (!ready) {
+        return {
+          success: false,
+          error: 'تعذر حذف الفعالية لأن الاتصال بالخادم السحابي غير مهيأ حالياً. يرجى تحديث الصفحة والمحاولة مرة أخرى.'
+        };
+      }
+    }
+
     const eventUuid = toDeterministicUuid(eventId, '4');
-    await client.from('event_promoters').delete().eq('event_id', eventUuid);
-    const { error } = await client.from('marketing_events').delete().eq('id', eventUuid);
+
+    const { error: promErr } = await client.from('event_promoters').delete().eq('event_id', eventUuid);
+    if (promErr) {
+      console.warn('[TayGroup Delete Event Promoters]', { eventUuid, promErr });
+    }
+
+    const { data: deletedRows, error, status } = await client
+      .from('marketing_events')
+      .delete()
+      .eq('id', eventUuid)
+      .select('id');
+
     if (error) {
+      console.warn('[TayGroup Delete Event Error]', { eventUuid, status, error });
       return { success: false, error: formatSupabaseWriteError(error, 'تعذر حذف الفعالية حالياً. يرجى المحاولة مرة أخرى.') };
     }
-    const { data: stillExists } = await client
+
+    const { data: stillExists, error: verifyErr } = await client
       .from('marketing_events')
       .select('id')
       .eq('id', eventUuid);
-    if (stillExists && stillExists.length > 0) {
+
+    if (verifyErr) {
+      console.warn('[TayGroup Delete Event Verify Error]', { eventUuid, verifyErr });
       return {
         success: false,
-        error: 'تعذر حذف الفعالية حالياً. يرجى المحاولة مرة أخرى لاحقاً.'
+        error: 'تعذر التحقق من اكتمال حذف الفعالية. يرجى تحديث الصفحة والمحاولة مرة أخرى.'
       };
     }
+
+    if (stillExists && stillExists.length > 0) {
+      console.warn('[TayGroup Delete Event Still Exists]', { eventUuid, deletedCount: deletedRows?.length || 0, status });
+      return {
+        success: false,
+        error: 'لم يتم حذف الفعالية من قاعدة البيانات. يرجى إعادة المحاولة أو تحديث الصفحة.'
+      };
+    }
+
+    console.info('[TayGroup Delete Event OK]', { eventUuid, deletedCount: deletedRows?.length || 0, status });
     return { success: true };
   } catch (err: any) {
     return { success: false, error: toFriendlyUserError(err, 'تعذر حذف الفعالية حالياً. يرجى المحاولة مرة أخرى.') };
@@ -1959,7 +2000,7 @@ export const upsertExtendedAppStateToSupabase = async (
   inspectionTemplates: InspectionTemplateItem[],
   availableClasses?: string[],
   spaceCategories?: AdSpaceCategoryItem[],
-  systemUsers?: SystemUser[],
+  _deprecatedSystemUsers?: SystemUser[],
   promoterAttendanceLogs?: PromoterAttendanceEntry[]
 ): Promise<boolean> => {
   const client = getSupabaseClient();
@@ -1991,16 +2032,6 @@ export const upsertExtendedAppStateToSupabase = async (
       if (b.classTier && b.classTier.trim()) classSet.add(b.classTier.trim());
     });
 
-    let resolvedUsers = systemUsers;
-    if (!resolvedUsers && typeof window !== 'undefined') {
-      try {
-        const raw = localStorage.getItem('tay_group_v2_users');
-        if (raw) resolvedUsers = JSON.parse(raw);
-      } catch {
-        // ignore
-      }
-    }
-
     let resolvedAttendance = promoterAttendanceLogs;
     if (!resolvedAttendance && typeof window !== 'undefined') {
       try {
@@ -2011,12 +2042,12 @@ export const upsertExtendedAppStateToSupabase = async (
       }
     }
 
+    // لا يتم تخزين بيانات المستخدمين أو كلمات المرور مطلقاً داخل __APP_STATE_META__
     const payload = JSON.stringify({
       permanentPromoters,
       inspectionTemplates,
       availableClasses: Array.from(classSet),
       spaceCategories: spaceCategories || undefined,
-      systemUsers: resolvedUsers || undefined,
       promoterAttendanceLogs: resolvedAttendance || undefined,
       branchClassOverrides,
       branchEmailOverrides,
@@ -2180,7 +2211,6 @@ export const fetchAllEntitiesFromSupabase = async (
       let cloudInspectionTemplates: InspectionTemplateItem[] | null = null;
       let cloudAvailableClasses: string[] | null = null;
       let cloudSpaceCategories: AdSpaceCategoryItem[] | null = null;
-      let cloudSystemUsers: SystemUser[] | null = null;
       let cloudPromoterAttendanceLogs: PromoterAttendanceEntry[] | null = null;
       let cloudBranchClassOverrides: Record<string, string> | null = null;
       let cloudBranchEmailOverrides: Record<string, { branchEmail?: string; ownerEmail?: string; edaManagerEmail?: string }> | null = null;
@@ -2219,9 +2249,6 @@ export const fetchAllEntitiesFromSupabase = async (
             }
             if (Array.isArray(parsed.spaceCategories)) {
               cloudSpaceCategories = parsed.spaceCategories;
-            }
-            if (Array.isArray(parsed.systemUsers) && parsed.systemUsers.length > 0) {
-              cloudSystemUsers = parsed.systemUsers;
             }
             if (Array.isArray(parsed.promoterAttendanceLogs)) {
               cloudPromoterAttendanceLogs = parsed.promoterAttendanceLogs;
@@ -2380,7 +2407,7 @@ export const fetchAllEntitiesFromSupabase = async (
       inspectionTemplates: cloudInspectionTemplates,
       availableClasses: cloudAvailableClasses,
       spaceCategories: cloudSpaceCategories,
-      systemUsers: cloudSystemUsers,
+      systemUsers: null,
       promoterAttendanceLogs: cloudPromoterAttendanceLogs,
       branchClassOverrides: cloudBranchClassOverrides,
       branchEmailOverrides: cloudBranchEmailOverrides,
@@ -2476,14 +2503,14 @@ export const syncAllEntitiesToSupabase = async (payload: {
       if (ok) counts.reports++;
     }
 
-    // 8. حفظ جداول البروموتر الدائم وقوالب التفتيش المخصصة والكلاسات والكاتجري والمستخدمين
+  // 8. حفظ جداول البروموتر الدائم وقوالب التفتيش المخصصة والكلاسات والكاتجري (بدون بيانات المستخدمين)
     await upsertExtendedAppStateToSupabase(
       cloudBranches,
       payload.permanentPromoters || [],
       payload.inspectionTemplates || [],
       payload.availableClasses,
       payload.spaceCategories,
-      payload.systemUsers,
+      undefined,
       payload.promoterAttendanceLogs
     );
 
@@ -2504,14 +2531,14 @@ export const syncAllEntitiesToSupabase = async (payload: {
 /**
  * مسح كافة البيانات المؤقتة/التشغيلية (الشركات، المساحات المصورة، الحجوزات، الفعاليات، التفتيش، التقارير،
  * جداول البروموتر الدائم، وسجلات حضور البروموتر) من Supabase مع الحفاظ على شبكة الفروع الـ 75 وقوالب التفتيش
- * والأسعار وحساب مدير النظام وأي حسابات مخصصة.
+ * والأسعار.
  */
 export const clearTransactionalDataFromSupabase = async (payload: {
   branches: Branch[];
   inspectionTemplates: InspectionTemplateItem[];
   availableClasses: string[];
   spaceCategories: AdSpaceCategoryItem[];
-  systemUsers: SystemUser[];
+  systemUsers?: SystemUser[];
 }): Promise<{ success: boolean; error?: string }> => {
   const client = getSupabaseClient();
   if (!client) {
@@ -2543,14 +2570,14 @@ export const clearTransactionalDataFromSupabase = async (payload: {
     await deleteAllFromTable('field_tasks_reports', APP_STATE_META_UUID);
     await deleteAllFromTable('partner_companies');
 
-    // تحديث سجل الميتاداتا المركزي لتصفير البروموتر الدائم وسجلات الحضور وحفظ المستخدمين المنقحين
+    // تحديث سجل الميتاداتا المركزي لتصفير البروموتر الدائم وسجلات الحضور دون أي بيانات مستخدمين
     await upsertExtendedAppStateToSupabase(
       payload.branches,
       [],
       payload.inspectionTemplates,
       payload.availableClasses,
       payload.spaceCategories,
-      payload.systemUsers,
+      undefined,
       []
     );
 
@@ -2594,3 +2621,367 @@ export const initBranchesViaSupabase = async (): Promise<{
     };
   }
 };
+
+/**
+ * دالة RPC آمنة للزوار الخارجيين لإضافة طلب حجز فعالية دون منح صلاحيات INSERT مباشرة على الجداول لـ anon
+ */
+export interface ExternalBookingRpcInput {
+  requestNumber: string;
+  scope: MarketingEvent['scope'];
+  companyName: string;
+  contactPerson: string;
+  contactPhone: string;
+  contactEmail?: string;
+  title: string;
+  campaignType: string;
+  bookingSubmittedDate: string;
+  promoterCount: number;
+  targetSalesRevenue: number;
+  promotionalOfferTitle?: string;
+  discountPercentage?: number;
+  grossProfitPercentage?: number;
+  availableItemsSummary?: string;
+  availableItems?: Array<{ id: string; name: string; quantityOrNotes?: string }>;
+  notes?: string;
+  branches: Array<{
+    branchId: string;
+    branchName: string;
+    startDate: string;
+    endDate: string;
+  }>;
+}
+
+export const submitExternalEventBookingViaRpc = async (
+  input: ExternalBookingRpcInput
+): Promise<{
+  success: boolean;
+  rpcMissing?: boolean;
+  requestNumber?: string;
+  error?: string;
+}> => {
+  const client = getSupabaseClient();
+  if (!client) {
+    return { success: false, error: 'الخدمة غير متاحة حالياً. يرجى المحاولة بعد لحظات.' };
+  }
+
+  try {
+    const { data, error } = await client.rpc('submit_external_event_booking', {
+      p_payload: input
+    });
+
+    if (error) {
+      const code = String((error as any)?.code || '');
+      const msg = String(error.message || '');
+      const isMissingRpc =
+        code === 'PGRST202' ||
+        code === '42883' ||
+        msg.toLowerCase().includes('could not find the function') ||
+        msg.toLowerCase().includes('does not exist');
+      return {
+        success: false,
+        rpcMissing: isMissingRpc,
+        error: formatSupabaseWriteError(
+          error,
+          'عذراً، تعذر إرسال طلب الحجز في الوقت الحالي. يرجى المحاولة مرة أخرى بعد لحظات.'
+        )
+      };
+    }
+
+    const resultObj = Array.isArray(data) ? data[0] : data;
+    return {
+      success: true,
+      requestNumber: resultObj?.request_number || input.requestNumber
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: toFriendlyUserError(
+        err,
+        'عذراً، تعذر إرسال طلب الحجز في الوقت الحالي. يرجى التأكد من الاتصال والمحاولة مرة أخرى.'
+      )
+    };
+  }
+};
+
+/**
+ * دالة RPC آمنة للزوار الخارجيين للاستعلام عن طلب حجز برقم الطلب المرجعي ومعرفة رد الإدارة فقط
+ */
+export const trackEventRequestViaRpc = async (
+  requestNumber: string,
+  existingBranches: Branch[] = []
+): Promise<{
+  success: boolean;
+  rpcMissing?: boolean;
+  events: MarketingEvent[];
+  error?: string;
+}> => {
+  const client = getSupabaseClient();
+  const cleanQuery = requestNumber.trim();
+  if (!client || !cleanQuery) {
+    return { success: false, events: [] };
+  }
+
+  try {
+    const { data, error } = await client.rpc('track_event_request_by_number', {
+      p_request_number: cleanQuery
+    });
+
+    if (error) {
+      const code = String((error as any)?.code || '');
+      const msg = String(error.message || '');
+      const isMissingRpc =
+        code === 'PGRST202' ||
+        code === '42883' ||
+        msg.toLowerCase().includes('could not find the function') ||
+        msg.toLowerCase().includes('does not exist');
+      return {
+        success: false,
+        rpcMissing: isMissingRpc,
+        events: [],
+        error: formatSupabaseWriteError(error, 'تعذر الاستعلام عن الطلب حالياً.')
+      };
+    }
+
+    const rows = Array.isArray(data) ? data : data ? [data] : [];
+    const branchById = new Map<string, Branch>();
+    existingBranches.forEach(b => branchById.set(b.id, b));
+    const companyById = new Map<string, PartnerCompany>();
+
+    const events = mapEventRowsToMarketingEvents(rows, [], branchById, companyById);
+    return { success: true, events };
+  } catch (err: any) {
+    return {
+      success: false,
+      events: [],
+      error: toFriendlyUserError(err, 'تعذر الاستعلام عن الطلب حالياً.')
+    };
+  }
+};
+
+export interface PublicEventBusyRange {
+  branchId: string;
+  branchName?: string;
+  startDate: string;
+  endDate: string;
+  status: 'approved' | 'preliminary_approved';
+}
+
+export interface PublicSpaceBusyRange {
+  branchId: string;
+  spaceId?: string;
+  spaceType: string;
+  startDate: string;
+  endDate: string;
+  status: 'active' | 'confirmed';
+}
+
+/**
+ * جلب المواعيد والمساحات المحجوزة فقط للزوار الخارجيين عبر دالة RPC عامة خفيفة
+ * بدون أي أسماء شركات أو عقود أو بيانات موظفين أو مستخدمين.
+ */
+export const fetchPublicAvailabilityFromSupabase = async (): Promise<{
+  success: boolean;
+  rpcMissing?: boolean;
+  eventRanges: PublicEventBusyRange[];
+  spaceRanges: PublicSpaceBusyRange[];
+}> => {
+  const client = getSupabaseClient();
+  if (!client) {
+    return { success: false, eventRanges: [], spaceRanges: [] };
+  }
+
+  try {
+    const { data, error } = await client.rpc('get_public_availability');
+
+    if (error) {
+      const code = String((error as any)?.code || '');
+      const msg = String(error.message || '').toLowerCase();
+      const isMissingRpc =
+        code === 'PGRST202' ||
+        code === '42883' ||
+        msg.includes('could not find the function') ||
+        msg.includes('does not exist');
+      return {
+        success: false,
+        rpcMissing: isMissingRpc,
+        eventRanges: [],
+        spaceRanges: []
+      };
+    }
+
+    const payload = Array.isArray(data) ? data[0] : data;
+    const rawEvents = Array.isArray(payload?.event_ranges)
+      ? payload.event_ranges
+      : Array.isArray(payload?.eventRanges)
+      ? payload.eventRanges
+      : [];
+    const rawSpaces = Array.isArray(payload?.space_ranges)
+      ? payload.space_ranges
+      : Array.isArray(payload?.spaceRanges)
+      ? payload.spaceRanges
+      : [];
+
+    const eventRanges: PublicEventBusyRange[] = rawEvents
+      .filter((r: any) => r && (r.branch_id || r.branchId) && (r.start_date || r.startDate))
+      .map((r: any) => ({
+        branchId: String(r.branch_id || r.branchId),
+        branchName: r.branch_name || r.branchName || undefined,
+        startDate: String(r.start_date || r.startDate),
+        endDate: String(r.end_date || r.endDate || r.start_date || r.startDate),
+        status: (r.approval_status || r.status) === 'preliminary_approved' ? 'preliminary_approved' : 'approved'
+      }));
+
+    const spaceRanges: PublicSpaceBusyRange[] = rawSpaces
+      .filter((r: any) => r && (r.branch_id || r.branchId) && (r.start_date || r.startDate))
+      .map((r: any) => ({
+        branchId: String(r.branch_id || r.branchId),
+        spaceId: r.space_id || r.spaceId || undefined,
+        spaceType: String(r.space_type || r.spaceType || ''),
+        startDate: String(r.start_date || r.startDate),
+        endDate: String(r.end_date || r.endDate || r.start_date || r.startDate),
+        status: r.status === 'confirmed' ? 'confirmed' : 'active'
+      }));
+
+    return { success: true, eventRanges, spaceRanges };
+  } catch {
+    return { success: false, eventRanges: [], spaceRanges: [] };
+  }
+};
+
+export interface ExternalPortalBookingRpcInput {
+  requestNumber: string;
+  companyName: string;
+  brandCategory: string;
+  contactPerson: string;
+  phone: string;
+  approvedEmails: string[];
+  startDate: string;
+  endDate: string;
+  artworkUrl?: string;
+  notes?: string;
+  discountPercent: number;
+  indoorOfferTitle?: string;
+  indoorDiscountPct?: number;
+  items: Array<{
+    branchId: string;
+    branchName: string;
+    branchClass: string;
+    spaceId: string;
+    spaceType: string;
+    agreedPrice: number;
+    includeIndoorEvent: boolean;
+    includeOutdoorEvent: boolean;
+  }>;
+}
+
+/**
+ * دالة RPC آمنة للزوار الخارجيين لإرسال طلب إيجار الواجهات والمساحات عبر بوابة ?portal= دون الحاجة لصلاحيات INSERT مباشرة
+ */
+export const submitExternalPortalBookingViaRpc = async (
+  input: ExternalPortalBookingRpcInput
+): Promise<{
+  success: boolean;
+  rpcMissing?: boolean;
+  requestNumber?: string;
+  error?: string;
+}> => {
+  const client = getSupabaseClient();
+  if (!client) {
+    return { success: false, error: 'الخدمة غير متاحة حالياً. يرجى المحاولة بعد لحظات.' };
+  }
+
+  try {
+    const { data, error } = await client.rpc('submit_external_portal_booking', {
+      p_payload: input
+    });
+
+    if (error) {
+      const code = String((error as any)?.code || '');
+      const msg = String(error.message || '').toLowerCase();
+      const isMissingRpc =
+        code === 'PGRST202' ||
+        code === '42883' ||
+        msg.includes('could not find the function') ||
+        msg.includes('does not exist');
+      return {
+        success: false,
+        rpcMissing: isMissingRpc,
+        error: formatSupabaseWriteError(
+          error,
+          'عذراً، تعذر إرسال طلب إيجار المساحات في الوقت الحالي. يرجى المحاولة مرة أخرى بعد لحظات.'
+        )
+      };
+    }
+
+    const resultObj = Array.isArray(data) ? data[0] : data;
+    return {
+      success: true,
+      requestNumber: resultObj?.request_number || input.requestNumber
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: toFriendlyUserError(
+        err,
+        'عذراً، تعذر إرسال طلب إيجار المساحات في الوقت الحالي. يرجى التأكد من الاتصال والمحاولة مرة أخرى.'
+      )
+    };
+  }
+};
+
+/**
+ * دالة RPC آمنة للزوار الخارجيين لإعادة إرسال طلب مرفوض بعد تغيير الفرع أو الموعد بدون الاعتماد على AppProvider
+ */
+export const resubmitRejectedEventViaRpc = async (
+  eventId: string,
+  payload: {
+    requestNumber?: string;
+    branchId: string;
+    branchName: string;
+    startDate: string;
+    endDate: string;
+    customerNote?: string;
+  }
+): Promise<{ success: boolean; rpcMissing?: boolean; error?: string }> => {
+  const client = getSupabaseClient();
+  if (!client) {
+    return { success: false, error: 'الخدمة غير متاحة حالياً. يرجى المحاولة بعد لحظات.' };
+  }
+
+  try {
+    const { error } = await client.rpc('resubmit_rejected_external_event', {
+      p_event_id: eventId,
+      p_branch_id: payload.branchId,
+      p_branch_name: payload.branchName,
+      p_start_date: payload.startDate,
+      p_end_date: payload.endDate,
+      p_customer_note: (payload.customerNote || '').trim() || null
+    });
+
+    if (error) {
+      const code = String((error as any)?.code || '');
+      const msg = String(error.message || '').toLowerCase();
+      const isMissingRpc =
+        code === 'PGRST202' ||
+        code === '42883' ||
+        msg.includes('could not find the function') ||
+        msg.includes('does not exist');
+      return {
+        success: false,
+        rpcMissing: isMissingRpc,
+        error: formatSupabaseWriteError(
+          error,
+          'عذراً، تعذر حفظ التعديل وإعادة إرسال الطلب حالياً. يرجى المحاولة مرة أخرى.'
+        )
+      };
+    }
+
+    return { success: true };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: toFriendlyUserError(err, 'عذراً، تعذر حفظ التعديل وإعادة إرسال الطلب حالياً.')
+    };
+  }
+};
+

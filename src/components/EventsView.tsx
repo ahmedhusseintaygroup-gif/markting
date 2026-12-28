@@ -2556,9 +2556,9 @@ export const EventsView: React.FC = () => {
           <div className="flex items-start gap-2.5">
             <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
             <div className="space-y-0.5 leading-relaxed">
-              <div className="font-extrabold">الإيفينتات المسجلة محجوبة مؤقتاً بسبب إعدادات الاستضافة</div>
+              <div className="font-extrabold">جداول الفعاليات محمية بسياسات الصلاحيات المقيدة</div>
               <p className="font-semibold text-amber-900">
-                أضف مفتاح <code className="font-mono bg-amber-100 px-1.5 py-0.5 rounded border border-amber-300">SUPABASE_SERVICE_ROLE_KEY</code> في لوحة الأسرار (<strong>Secrets</strong>) ثم اضغط «إعادة التحقق وجلب الإيفينتات» لإظهار جميع الإيفينتات والشركات المسجلة وحفظ التعديلات.
+                تعمل المنظومة الآن بصلاحيات الوصول المقيدة لحماية البيانات. تأكد من تفعيل سياسات القراءة المعتمدة أو الدوال المخصصة (RPC) ثم اضغط «تحديث البيانات».
               </p>
             </div>
           </div>
@@ -2573,33 +2573,7 @@ export const EventsView: React.FC = () => {
         </div>
       )}
 
-      {/* إشعار فوري لنتيجة الحفظ أو أي خطأ في تعديل/رفض/حذف الإيفينتات */}
-      {eventsActionAlert && (
-        <div
-          className={`flex items-center justify-between gap-3 px-4 py-3 rounded-xl border text-xs font-extrabold shadow-xs ${
-            eventsActionAlert.type === 'error'
-              ? 'bg-red-50 border-red-300 text-red-900'
-              : 'bg-emerald-50 border-emerald-300 text-emerald-900'
-          }`}
-        >
-          <div className="flex items-center gap-2">
-            {eventsActionAlert.type === 'error' ? (
-              <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
-            ) : (
-              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-            )}
-            <span>{eventsActionAlert.message}</span>
-          </div>
-          <button
-            type="button"
-            onClick={clearEventsActionAlert}
-            className="p-1 rounded-lg hover:bg-black/5 cursor-pointer shrink-0"
-            aria-label="إغلاق"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-      )}
+
 
       {/* ===================================================================== */}
       {/* خريطة الفروع التفاعلية (الفرع × اليوم / الشهر × الشركة)               */}

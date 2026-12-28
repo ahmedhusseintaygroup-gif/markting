@@ -23,30 +23,31 @@ import { PromoterAttendanceView } from './components/PromoterAttendanceView';
 import { MobileBottomNav } from './components/MobileBottomNav';
 import { ExternalLink, ShieldCheck, Database, AlertCircle, CheckCircle2, X } from 'lucide-react';
 
+type ExternalRouteMode = 'none' | 'all' | 'internal_branch' | 'outdoor_campaign' | 'company_portal';
+
+const parseExternalRouteMode = (): ExternalRouteMode => {
+  if (typeof window === 'undefined') return 'none';
+  const params = new URLSearchParams(window.location.search);
+  const portalParam = (params.get('portal') || '').toLowerCase();
+  const bookingParam = (params.get('booking') || '').toLowerCase();
+  if (
+    portalParam === 'company' ||
+    portalParam === 'rentals' ||
+    portalParam === 'spaces' ||
+    bookingParam === 'company' ||
+    bookingParam === 'rentals' ||
+    bookingParam === 'spaces'
+  ) {
+    return 'company_portal';
+  }
+  if (bookingParam === 'indoor' || bookingParam === 'internal') return 'internal_branch';
+  if (bookingParam === 'outdoor') return 'outdoor_campaign';
+  if (bookingParam === 'events' || bookingParam === 'all' || bookingParam === 'event') return 'all';
+  return 'none';
+};
+
 const MainLayout: React.FC = () => {
   const { activeTab, setActiveTab, currentUser, eventsActionAlert, clearEventsActionAlert } = useApp();
-
-  // فحص ما إذا كان الرابط مرسلاً كرابط خارجي لحجز الإيفينتات (?booking=events أو ?booking=indoor أو ?booking=outdoor)
-  // أو كرابط خارجي لبوابة تسجيل الشركات وإيجار الواجهات والأماكن (?portal=company أو ?booking=rentals أو ?booking=company)
-  const [externalBookingMode, setExternalBookingMode] = useState<'none' | 'all' | 'internal_branch' | 'outdoor_campaign' | 'company_portal'>(() => {
-    const params = new URLSearchParams(window.location.search);
-    const portalParam = (params.get('portal') || '').toLowerCase();
-    const bookingParam = (params.get('booking') || '').toLowerCase();
-    if (
-      portalParam === 'company' ||
-      portalParam === 'rentals' ||
-      portalParam === 'spaces' ||
-      bookingParam === 'company' ||
-      bookingParam === 'rentals' ||
-      bookingParam === 'spaces'
-    ) {
-      return 'company_portal';
-    }
-    if (bookingParam === 'indoor' || bookingParam === 'internal') return 'internal_branch';
-    if (bookingParam === 'outdoor') return 'outdoor_campaign';
-    if (bookingParam === 'events' || bookingParam === 'all' || bookingParam === 'event') return 'all';
-    return 'none';
-  });
 
   // حالة طي القائمة الجانبية (مخزنة في المتصفح)
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(() => {
@@ -71,32 +72,6 @@ const MainLayout: React.FC = () => {
       setIsSidebarCollapsed(prev => !prev);
     }
   };
-
-  if (externalBookingMode === 'company_portal') {
-    return (
-      <div className="min-h-screen bg-[#faf6f3] text-slate-900 font-['Cairo',sans-serif] py-6 px-4 sm:px-6 lg:px-8">
-        <CompanyPortal
-          isExternalStandalone={true}
-          onBackToAdmin={() => {
-            const url = new URL(window.location.href);
-            url.searchParams.delete('portal');
-            url.searchParams.delete('booking');
-            window.history.replaceState({}, '', url.toString());
-            setExternalBookingMode('none');
-            setActiveTab('rentals');
-          }}
-        />
-      </div>
-    );
-  }
-
-  if (externalBookingMode !== 'none') {
-    return (
-      <ExternalEventBookingView
-        initialScope={externalBookingMode}
-      />
-    );
-  }
 
   if (!currentUser) {
     return <LoginView />;
@@ -136,28 +111,28 @@ const MainLayout: React.FC = () => {
 
         {/* محتوى الشاشات والتبويبات */}
         <main className="flex-1 w-full max-w-[1600px] mx-auto px-3 sm:px-6 lg:px-8 py-4 sm:py-6 safe-area-bottom-offset lg:pb-6">
-          {eventsActionAlert && activeTab !== 'events' && (
+          {eventsActionAlert && (
             <div
               key={eventsActionAlert.id}
-              className={`mb-4 flex items-center justify-between gap-3 px-4 py-3 rounded-xl border text-sm font-bold shadow-sm ${
+              className={`fixed bottom-20 lg:bottom-6 left-1/2 -translate-x-1/2 z-[120] w-[calc(100%-2rem)] max-w-lg flex items-center justify-between gap-3 px-4 py-3 rounded-xl border text-xs sm:text-sm font-extrabold shadow-xl ${
                 eventsActionAlert.type === 'error'
-                  ? 'bg-red-50 border-red-200 text-red-800'
-                  : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                  ? 'bg-red-600 border-red-700 text-white'
+                  : 'bg-emerald-700 border-emerald-800 text-white'
               }`}
               role="alert"
             >
               <div className="flex items-center gap-2 min-w-0">
                 {eventsActionAlert.type === 'error' ? (
-                  <AlertCircle className="w-4 h-4 shrink-0 text-red-600" />
+                  <AlertCircle className="w-4 h-4 shrink-0 text-white" />
                 ) : (
-                  <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
+                  <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-200" />
                 )}
-                <span className="truncate">{eventsActionAlert.message}</span>
+                <span className="leading-snug">{eventsActionAlert.message}</span>
               </div>
               <button
                 type="button"
                 onClick={clearEventsActionAlert}
-                className="p-1 rounded-lg hover:bg-black/5 transition-colors shrink-0 cursor-pointer"
+                className="p-1 rounded-lg hover:bg-white/15 transition-colors shrink-0 cursor-pointer"
                 aria-label="إغلاق التنبيه"
               >
                 <X className="w-4 h-4" />
@@ -235,6 +210,26 @@ const MainLayout: React.FC = () => {
 };
 
 export default function App() {
+  const [externalBookingMode, setExternalBookingMode] = useState<ExternalRouteMode>(parseExternalRouteMode);
+
+  useEffect(() => {
+    const syncFromUrl = () => setExternalBookingMode(parseExternalRouteMode());
+    window.addEventListener('popstate', syncFromUrl);
+    return () => window.removeEventListener('popstate', syncFromUrl);
+  }, []);
+
+  if (externalBookingMode === 'company_portal') {
+    return (
+      <div className="min-h-screen bg-[#faf6f3] text-slate-900 font-['Cairo',sans-serif] py-6 px-4 sm:px-6 lg:px-8">
+        <CompanyPortal isExternalStandalone={true} />
+      </div>
+    );
+  }
+
+  if (externalBookingMode !== 'none') {
+    return <ExternalEventBookingView initialScope={externalBookingMode} />;
+  }
+
   return (
     <AppProvider>
       <MainLayout />

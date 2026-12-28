@@ -1,5 +1,6 @@
 import React, { useState, useMemo, useEffect } from 'react';
-import { useApp } from '../context/AppContext';
+import { useOptionalApp } from '../context/AppContext';
+import { usePublicPortalData } from '../hooks/usePublicPortalData';
 import {
   MarketingEvent,
   EventPromoter,
@@ -11,6 +12,11 @@ import {
   formatOverlapDateRangeAr,
   BusyBranchDateRange
 } from '../lib/eventConflicts';
+import {
+  submitExternalEventBookingViaRpc,
+  trackEventRequestViaRpc,
+  resubmitRejectedEventViaRpc
+} from '../lib/supabase';
 import {
   Calendar,
   Store,
@@ -89,20 +95,19 @@ export const ExternalEventBookingView: React.FC<ExternalEventBookingViewProps> =
   initialScope = 'all',
   onBackToAdmin
 }) => {
-  const {
-    branches,
-    companies,
-    events,
-    addEvent,
-    addEventAsync,
-    resubmitRejectedEventAsync,
-    addCompany,
-    addCompanyAsync,
-    refreshEventsFromCloud,
-    eventsRealtimeStatus,
-    lastEventsSyncAt,
-    isSyncingToCloud
-  } = useApp();
+  const appCtx = useOptionalApp();
+  const isStandalone = !appCtx;
+  const publicData = usePublicPortalData(isStandalone);
+
+  const branches = appCtx ? appCtx.branches : publicData.branches;
+  const companies = appCtx ? appCtx.companies : [];
+  const events = appCtx ? appCtx.events : [];
+  const eventsRealtimeStatus = appCtx ? appCtx.eventsRealtimeStatus : 'offline';
+  const lastEventsSyncAt = appCtx ? appCtx.lastEventsSyncAt : publicData.lastSyncedAt;
+  const isSyncingToCloud = appCtx ? appCtx.isSyncingToCloud : publicData.isLoading;
+  const refreshAvailability = appCtx
+    ? appCtx.refreshEventsFromCloud
+    : publicData.refreshPublicAvailability;
 
   // قراءة رقم طلب للمتابعة من الرابط إن وجد (?track=TAY-...)
   const initialTrackCode = useMemo(() => {
@@ -186,6 +191,7 @@ export const ExternalEventBookingView: React.FC<ExternalEventBookingViewProps> =
   const [trackQuery, setTrackQuery] = useState<string>(initialTrackCode);
   const [activeTrackedQuery, setActiveTrackedQuery] = useState<string>(initialTrackCode);
   const [isRefreshingTrack, setIsRefreshingTrack] = useState<boolean>(false);
+  const [rpcTrackedEvents, setRpcTrackedEvents] = useState<MarketingEvent[]>([]);
   const [recentRequests, setRecentRequests] = useState<RecentRequestSummary[]>(() => {
     try {
       const saved = localStorage.getItem(RECENT_REQUESTS_STORAGE_KEY);
@@ -256,12 +262,17 @@ export const ExternalEventBookingView: React.FC<ExternalEventBookingViewProps> =
     });
   }, [branches]);
 
-  // عند فتح رابط متابعة طلب (?track=TAY-...) اجلب أحدث حالة من قاعدة البيانات فوراً
+  // عند فتح رابط متابعة طلب (?track=TAY-...) اجلب أحدث حالة عبر دالة RPC المخصصة
   useEffect(() => {
     if (!initialTrackCode) return;
     setIsRefreshingTrack(true);
-    refreshEventsFromCloud().finally(() => setIsRefreshingTrack(false));
-  }, [initialTrackCode, refreshEventsFromCloud]);
+    Promise.all([
+      trackEventRequestViaRpc(initialTrackCode, branches).then(res => {
+        if (res.success) setRpcTrackedEvents(res.events);
+      }),
+      refreshAvailability()
+    ]).finally(() => setIsRefreshingTrack(false));
+  }, [initialTrackCode, refreshAvailability]);
 
   // ضمان مزامنة الفروع المختارة مع جدول مواعيدها
   useEffect(() => {
@@ -462,11 +473,32 @@ export const ExternalEventBookingView: React.FC<ExternalEventBookingViewProps> =
   // حساب الفترات المحجوزة مسبقاً لكل فرع (دون كشف أسماء الشركات أو بياناتها الخاصة لحماية الخصوصية)
   const branchBusyRangesMap = useMemo(() => {
     const map = new Map<string, BusyBranchDateRange[]>();
+    if (!isStandalone) {
+      branches.forEach(b => {
+        map.set(b.id, getApprovedBusyRangesForBranch(b.id, b.name, events));
+      });
+      return map;
+    }
+
+    const norm = (val?: string) => (val || '').trim().toLowerCase().replace(/\s+/g, ' ');
     branches.forEach(b => {
-      map.set(b.id, getApprovedBusyRangesForBranch(b.id, b.name, events));
+      const targetName = norm(b.name);
+      const ranges: BusyBranchDateRange[] = publicData.eventBusyRanges
+        .filter(r => {
+          const sameId = Boolean(r.branchId && r.branchId === b.id);
+          const sameName = Boolean(targetName && r.branchName && norm(r.branchName) === targetName);
+          return sameId || sameName;
+        })
+        .map(r => ({
+          startDate: r.startDate,
+          endDate: r.endDate >= r.startDate ? r.endDate : r.startDate,
+          status: r.status
+        }))
+        .sort((a, bRange) => a.startDate.localeCompare(bRange.startDate));
+      map.set(b.id, ranges);
     });
     return map;
-  }, [branches, events]);
+  }, [isStandalone, branches, events, publicData.eventBusyRanges]);
 
   const selectedBranchOverlaps = useMemo(() => {
     if (selectedScope !== 'internal_branch') return [];
@@ -562,18 +594,32 @@ export const ExternalEventBookingView: React.FC<ExternalEventBookingViewProps> =
 
     setIsRebooking(true);
     try {
-      const res = await resubmitRejectedEventAsync(rebookTargetEvent.id, {
-        branchId: chosenBranch.id,
-        branchName: chosenBranch.name,
-        startDate: rebookStartDate,
-        endDate: safeEnd,
-        customerNote: rebookNote
-      });
+      const res = appCtx
+        ? await appCtx.resubmitRejectedEventAsync(rebookTargetEvent.id, {
+            branchId: chosenBranch.id,
+            branchName: chosenBranch.name,
+            startDate: rebookStartDate,
+            endDate: safeEnd,
+            customerNote: rebookNote
+          })
+        : await resubmitRejectedEventViaRpc(rebookTargetEvent.id, {
+            requestNumber: rebookTargetEvent.requestNumber,
+            branchId: chosenBranch.id,
+            branchName: chosenBranch.name,
+            startDate: rebookStartDate,
+            endDate: safeEnd,
+            customerNote: rebookNote
+          });
       if (!res.success) {
         setRebookError(
           res.error || 'عذراً، تعذر حفظ التعديل وإعادة إرسال الطلب حالياً. يرجى التأكد من اتصال الإنترنت والمحاولة مرة أخرى.'
         );
         return;
+      }
+
+      if (isStandalone) {
+        await fetchTrackedViaRpc(activeTrackedQuery || rebookTargetEvent.requestNumber || '');
+        await refreshAvailability();
       }
 
       setRebookTargetEvent(null);
@@ -704,6 +750,143 @@ export const ExternalEventBookingView: React.FC<ExternalEventBookingViewProps> =
 
     setIsSubmitting(true);
     try {
+      const chosenExistingCompany = companyMode === 'existing' ? companies.find(c => c.id === selectedCompanyId) : undefined;
+      const effectiveCompanyName = chosenExistingCompany ? chosenExistingCompany.name : newCompanyName.trim();
+      const effectiveContactPerson = contactPerson.trim() || chosenExistingCompany?.contactPerson || 'مسؤول التواصل';
+      const effectiveContactPhone = contactPhone.trim() || chosenExistingCompany?.phone || '';
+      const effectiveContactEmail = contactEmail.trim() || chosenExistingCompany?.email || '';
+
+      // توليد رقم طلب مرجعي فريد يحمل سنة الحجز الفعلية للرجوع إليه ومعرفة رد الإدارة
+      const earliestDateForCode =
+        !isOutdoor && selectedIndoorBranchRows.length > 0
+          ? selectedIndoorBranchRows.map(r => r.startDate).sort()[0] || startDate
+          : startDate;
+      const yearStr = Number((earliestDateForCode || '').split('-')[0]) || bookingYear || new Date().getFullYear();
+      const randomDigits = Math.floor(100000 + Math.random() * 900000);
+      const refCode = isOutdoor
+        ? `TAY-OUT-${yearStr}-${randomDigits}`
+        : `TAY-IN-${yearStr}-${randomDigits}`;
+
+      const finalTitle =
+        title.trim() ||
+        (isOutdoor
+          ? `قافلة وإيفينت خارجي - ${effectiveCompanyName}`
+          : `إيفينت وحملة ترويجية - ${effectiveCompanyName}`);
+
+      const contactInfoNote =
+        effectiveContactPerson || effectiveContactPhone
+          ? `[رقم الطلب: ${refCode} | المسؤول: ${effectiveContactPerson} | ت: ${effectiveContactPhone || '-'}] `
+          : `[رقم الطلب: ${refCode}] `;
+
+      const finalItemsForRpc: OutdoorEventItem[] = isOutdoor
+        ? [
+            ...availableItems.filter(i => i.name.trim() !== ''),
+            ...(newItemName.trim()
+              ? [
+                  {
+                    id: `itm-${Date.now()}`,
+                    name: newItemName.trim(),
+                    quantityOrNotes: newItemNotes.trim() || undefined
+                  }
+                ]
+              : [])
+          ]
+        : [];
+
+      // المحاولة الأولى: إرسال الطلب عبر دالة RPC المعتمدة للزوار الخارجيين (دون INSERT مباشر لـ anon)
+      const rpcRes = await submitExternalEventBookingViaRpc({
+        requestNumber: refCode,
+        scope: isOutdoor ? 'outdoor_campaign' : 'internal_branch',
+        companyName: effectiveCompanyName,
+        contactPerson: effectiveContactPerson,
+        contactPhone: effectiveContactPhone,
+        contactEmail: effectiveContactEmail || undefined,
+        title: finalTitle,
+        campaignType,
+        bookingSubmittedDate: bookingDate,
+        promoterCount: Number(promoterCount),
+        targetSalesRevenue: Number(targetSales),
+        promotionalOfferTitle: isOutdoor ? undefined : offerTitle,
+        discountPercentage: isOutdoor ? undefined : Number(discountPct),
+        grossProfitPercentage: isOutdoor ? Number(grossProfitPct) : undefined,
+        availableItemsSummary: isOutdoor ? availableItemsSummary.trim() : undefined,
+        availableItems: isOutdoor ? finalItemsForRpc : undefined,
+        notes: `${contactInfoNote}${notes}`.trim(),
+        branches: isOutdoor
+          ? [
+              {
+                branchId: 'EVENT',
+                branchName: 'Event',
+                startDate,
+                endDate: endDate && endDate >= startDate ? endDate : startDate
+              }
+            ]
+          : selectedIndoorBranchRows.map(r => ({
+              branchId: r.branch.id,
+              branchName: r.branch.name,
+              startDate: r.startDate || startDate,
+              endDate: r.endDate && r.endDate >= (r.startDate || startDate) ? r.endDate : (r.startDate || startDate)
+            }))
+      });
+
+      if (rpcRes.success) {
+        const finalRefCode = rpcRes.requestNumber || refCode;
+        const savedBranchItems = isOutdoor
+          ? [
+              {
+                branchId: 'EVENT',
+                branchCode: 'OUTDOOR',
+                branchName: 'فعالية خارجية (Outdoor Event)',
+                governorate: 'خارجي',
+                startDate,
+                endDate: endDate && endDate >= startDate ? endDate : startDate
+              }
+            ]
+          : selectedIndoorBranchRows.map(r => ({
+              branchId: r.branch.id,
+              branchCode: r.branch.code,
+              branchName: r.branch.name,
+              governorate: r.branch.governorate,
+              startDate: r.startDate || startDate,
+              endDate: r.endDate && r.endDate >= (r.startDate || startDate) ? r.endDate : (r.startDate || startDate)
+            }));
+
+        saveRecentRequest({
+          requestNumber: finalRefCode,
+          title: finalTitle,
+          companyName: effectiveCompanyName,
+          scope: isOutdoor ? 'outdoor_campaign' : 'internal_branch',
+          branchesCount: savedBranchItems.length,
+          createdAt: new Date().toISOString().split('T')[0]
+        });
+
+        const allStarts = savedBranchItems.map(i => i.startDate).sort();
+        const allEnds = savedBranchItems.map(i => i.endDate).sort();
+        setSubmittedBooking({
+          referenceCode: finalRefCode,
+          title: finalTitle,
+          scope: isOutdoor ? 'outdoor_campaign' : 'internal_branch',
+          companyName: effectiveCompanyName,
+          branchItems: savedBranchItems,
+          startDate: allStarts[0] || startDate,
+          endDate: allEnds[allEnds.length - 1] || endDate,
+          promoterCount: Number(promoterCount),
+          targetSales: Number(targetSales)
+        });
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        return;
+      }
+
+      if (!rpcRes.rpcMissing || !appCtx) {
+        setFormError(
+          rpcRes.error ||
+            'عذراً، تعذر إرسال طلب الحجز في الوقت الحالي. يرجى التأكد من البيانات والمحاولة مرة أخرى.'
+        );
+        return;
+      }
+
+      // بديل تلقائي فقط داخل لوحة الإدارة عند غياب دالة RPC بعد داخل قاعدة البيانات
+      const { addCompanyAsync, addEventAsync } = appCtx;
       if (needsNewCompany) {
         const companyRes = await addCompanyAsync({
           name: newCompanyName.trim(),
@@ -722,28 +905,6 @@ export const ExternalEventBookingView: React.FC<ExternalEventBookingViewProps> =
         company = companyRes.company;
       }
       if (!company) return;
-
-      // توليد رقم طلب مرجعي فريد يحمل سنة الحجز الفعلية (مثل 2027) للرجوع إليه ومعرفة رد الإدارة
-      const earliestDateForCode =
-        !isOutdoor && selectedIndoorBranchRows.length > 0
-          ? selectedIndoorBranchRows.map(r => r.startDate).sort()[0] || startDate
-          : startDate;
-      const yearStr = Number((earliestDateForCode || '').split('-')[0]) || bookingYear || new Date().getFullYear();
-      const randomDigits = Math.floor(100000 + Math.random() * 900000);
-      const refCode = isOutdoor
-        ? `TAY-OUT-${yearStr}-${randomDigits}`
-        : `TAY-IN-${yearStr}-${randomDigits}`;
-
-      const finalTitle =
-        title.trim() ||
-        (isOutdoor
-          ? `قافلة وإيفينت خارجي - ${company.name}`
-          : `إيفينت وحملة ترويجية - ${company.name}`);
-
-      const contactInfoNote =
-        contactPerson.trim() || contactPhone.trim()
-          ? `[رقم الطلب: ${refCode} | المسؤول: ${contactPerson || 'غير محدد'} | ت: ${contactPhone || '-'}] `
-          : `[رقم الطلب: ${refCode}] `;
 
       const perPromoterSales =
         Number(promoterCount) > 0 ? Math.round(Number(actualSales) / Number(promoterCount)) : 0;
@@ -971,35 +1132,64 @@ export const ExternalEventBookingView: React.FC<ExternalEventBookingViewProps> =
   };
 
   // ============================================================================
-  // منطق البحث ومتابعة الطلب برقم الطلب لمعرفة الرد
+  // منطق البحث ومتابعة الطلب برقم الطلب لمعرفة الرد (عبر دالة RPC الآمنة)
   // ============================================================================
-  const handleRunTrackSearch = (e?: React.FormEvent, overrideCode?: string) => {
-    if (e) e.preventDefault();
-    const q = (overrideCode !== undefined ? overrideCode : trackQuery).trim();
-    setTrackQuery(q);
-    setActiveTrackedQuery(q);
-  };
-
-  const handleRefreshCloudStatus = async () => {
+  const fetchTrackedViaRpc = async (queryText: string) => {
+    const clean = queryText.trim();
+    if (!clean) {
+      setRpcTrackedEvents([]);
+      return;
+    }
     setIsRefreshingTrack(true);
     try {
-      await refreshEventsFromCloud();
+      const res = await trackEventRequestViaRpc(clean, branches);
+      if (res.success) {
+        setRpcTrackedEvents(res.events);
+      } else if (res.rpcMissing) {
+        setRpcTrackedEvents([]);
+      }
     } finally {
       setIsRefreshingTrack(false);
     }
   };
 
-  // الفعاليات المطابقة لرقم الطلب المدخل (أو رقم الموبايل)
+  const handleRunTrackSearch = async (e?: React.FormEvent, overrideCode?: string) => {
+    if (e) e.preventDefault();
+    const q = (overrideCode !== undefined ? overrideCode : trackQuery).trim();
+    setTrackQuery(q);
+    setActiveTrackedQuery(q);
+    await fetchTrackedViaRpc(q);
+  };
+
+  const handleRefreshCloudStatus = async () => {
+    setIsRefreshingTrack(true);
+    try {
+      await Promise.all([
+        activeTrackedQuery.trim() ? fetchTrackedViaRpc(activeTrackedQuery) : Promise.resolve(),
+        refreshAvailability()
+      ]);
+    } finally {
+      setIsRefreshingTrack(false);
+    }
+  };
+
+  // الفعاليات المطابقة لرقم الطلب المدخل (من نتائج RPC أو الذاكرة المحلية)
   const trackedMatchedEvents = useMemo(() => {
     const q = activeTrackedQuery.trim().toLowerCase();
     if (!q) return [];
-    return events.filter(ev => {
+    const byId = new Map<string, MarketingEvent>();
+    rpcTrackedEvents.forEach(ev => byId.set(ev.id, ev));
+    events.forEach(ev => {
+      if (byId.has(ev.id)) return;
       const reqNum = (ev.requestNumber || '').toLowerCase();
       const notesStr = (ev.notes || '').toLowerCase();
       const phoneStr = (ev.requesterPhone || '').toLowerCase();
-      return reqNum === q || reqNum.includes(q) || notesStr.includes(q) || (q.length >= 8 && phoneStr.includes(q));
+      if (reqNum === q || reqNum.includes(q) || notesStr.includes(q) || (q.length >= 8 && phoneStr.includes(q))) {
+        byId.set(ev.id, ev);
+      }
     });
-  }, [events, activeTrackedQuery]);
+    return Array.from(byId.values());
+  }, [rpcTrackedEvents, events, activeTrackedQuery]);
 
   // تجميع النتائج حسب رقم الطلب
   const trackedRequestGroups = useMemo(() => {
@@ -1894,30 +2084,32 @@ export const ExternalEventBookingView: React.FC<ExternalEventBookingViewProps> =
                       <span>أولاً: بيانات الشركة الراعية / الجهة المنظمة للإيفينت</span>
                     </h4>
 
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setCompanyMode('existing')}
-                        className={`px-3 py-1 rounded-lg font-bold transition-colors cursor-pointer ${
-                          companyMode === 'existing'
-                            ? 'bg-slate-900 text-white'
-                            : 'bg-white text-slate-700 border border-slate-300'
-                        }`}
-                      >
-                        اختيار من الشركات المسجلة ({companies.length})
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setCompanyMode('new')}
-                        className={`px-3 py-1 rounded-lg font-bold transition-colors cursor-pointer ${
-                          companyMode === 'new'
-                            ? 'bg-orange-700 text-white'
-                            : 'bg-white text-slate-700 border border-slate-300'
-                        }`}
-                      >
-                        + تسجيل اسم شركة جديدة
-                      </button>
-                    </div>
+                    {companies.length > 0 && (
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setCompanyMode('existing')}
+                          className={`px-3 py-1 rounded-lg font-bold transition-colors cursor-pointer ${
+                            companyMode === 'existing'
+                              ? 'bg-slate-900 text-white'
+                              : 'bg-white text-slate-700 border border-slate-300'
+                          }`}
+                        >
+                          اختيار من الشركات المسجلة ({companies.length})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setCompanyMode('new')}
+                          className={`px-3 py-1 rounded-lg font-bold transition-colors cursor-pointer ${
+                            companyMode === 'new'
+                              ? 'bg-orange-700 text-white'
+                              : 'bg-white text-slate-700 border border-slate-300'
+                          }`}
+                        >
+                          + تسجيل اسم شركة جديدة
+                        </button>
+                      </div>
+                    )}
                   </div>
 
                   <div className="grid grid-cols-1 md:grid-cols-4 gap-3.5">
