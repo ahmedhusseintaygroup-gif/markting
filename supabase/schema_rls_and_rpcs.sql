@@ -1,0 +1,1801 @@
+-- ============================================================================
+-- TAY GROUP (مجموعة صيدليات طاي - 75 فرعاً)
+-- Complete Idempotent PostgreSQL Schema, Auth/RBAC, RLS, Storage & Public RPCs
+-- Execute once in Supabase SQL Editor and re-run safely whenever updating policies.
+-- ============================================================================
+
+CREATE SCHEMA IF NOT EXISTS extensions;
+CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA extensions;
+
+-- ============================================================================
+-- 1. Core Domain Tables (9 tables) + Users Profile Table (app_users)
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS public.branches (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  code VARCHAR(32) NOT NULL UNIQUE,
+  branch_code VARCHAR(32),
+  name VARCHAR(256) NOT NULL,
+  name_ar VARCHAR(256),
+  governorate VARCHAR(64) NOT NULL DEFAULT 'الاسكندرية',
+  district VARCHAR(128) NOT NULL DEFAULT '',
+  address TEXT NOT NULL DEFAULT '',
+  location TEXT,
+  class_tier VARCHAR(32) DEFAULT 'Class A',
+  facade_type VARCHAR(64) DEFAULT 'واجهة زجاجية عريضة',
+  total_shelves INT DEFAULT 30,
+  digital_screens INT DEFAULT 0,
+  manager_name VARCHAR(128),
+  phone VARCHAR(32),
+  footfall_rating INT DEFAULT 3,
+  has_outdoor_space BOOLEAN DEFAULT FALSE,
+  license_number VARCHAR(64),
+  gln_code VARCHAR(32),
+  pharmacist_in_charge VARCHAR(128),
+  status VARCHAR(32) DEFAULT 'active',
+  latitude DOUBLE PRECISION,
+  longitude DOUBLE PRECISION,
+  location_url TEXT,
+  created_at TIMESTAMPTZ DEFAULT NOW(),
+  updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+ALTER TABLE public.branches ADD COLUMN IF NOT EXISTS branch_code VARCHAR(32);
+ALTER TABLE public.branches ADD COLUMN IF NOT EXISTS name_ar VARCHAR(256);
+ALTER TABLE public.branches ADD COLUMN IF NOT EXISTS location TEXT;
+ALTER TABLE public.branches ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
+
+CREATE TABLE IF NOT EXISTS public.partner_companies (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  name VARCHAR(128) NOT NULL,
+  brand_category VARCHAR(64),
+  contact_person VARCHAR(128) NOT NULL,
+  phone VARCHAR(32),
+  email VARCHAR(128),
+  portal_access_code VARCHAR(64) UNIQUE,
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS public.ad_spaces_inventory (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  branch_id UUID NOT NULL REFERENCES public.branches(id) ON DELETE CASCADE,
+  space_category VARCHAR(64) NOT NULL,
+  code_name VARCHAR(32) NOT NULL,
+  dimensions VARCHAR(64),
+  monthly_base_price DECIMAL(10,2) NOT NULL DEFAULT 0,
+  current_status VARCHAR(32) DEFAULT 'vacant',
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS public.space_bookings (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  contract_number VARCHAR(64) UNIQUE NOT NULL,
+  company_id UUID NOT NULL REFERENCES public.partner_companies(id),
+  branch_id UUID NOT NULL REFERENCES public.branches(id),
+  space_id UUID REFERENCES public.ad_spaces_inventory(id),
+  space_type VARCHAR(128) NOT NULL,
+  start_date DATE NOT NULL,
+  end_date DATE NOT NULL,
+  agreed_price DECIMAL(10,2) NOT NULL DEFAULT 0,
+  booking_source VARCHAR(32) DEFAULT 'marketing_office',
+  status VARCHAR(32) DEFAULT 'active',
+  artwork_url TEXT,
+  notes TEXT,
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+ALTER TABLE public.space_bookings DROP CONSTRAINT IF EXISTS space_bookings_status_check;
+ALTER TABLE public.space_bookings
+  ADD CONSTRAINT space_bookings_status_check
+  CHECK (status IN ('pending_approval', 'preliminary_approved', 'confirmed', 'active', 'completed', 'cancelled'));
+
+CREATE TABLE IF NOT EXISTS public.marketing_events (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  title VARCHAR(256) NOT NULL,
+  scope VARCHAR(32) NOT NULL CHECK (scope IN ('internal_branch', 'outdoor_campaign')),
+  branch_id UUID NOT NULL REFERENCES public.branches(id),
+  company_id UUID NOT NULL REFERENCES public.partner_companies(id),
+  start_date DATE NOT NULL,
+  end_date DATE NOT NULL,
+  promoter_count INT DEFAULT 2,
+  target_sales_revenue DECIMAL(10,2) DEFAULT 0,
+  actual_sales_revenue DECIMAL(10,2) DEFAULT 0,
+  status VARCHAR(32) DEFAULT 'scheduled',
+  notes TEXT,
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS public.event_promoters (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  event_id UUID NOT NULL REFERENCES public.marketing_events(id) ON DELETE CASCADE,
+  name VARCHAR(128) NOT NULL,
+  phone VARCHAR(32),
+  check_in_time VARCHAR(32),
+  check_out_time VARCHAR(32),
+  status VARCHAR(32) DEFAULT 'scheduled',
+  sales_achieved DECIMAL(10,2) DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS public.pharmacy_inspections (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  branch_id UUID NOT NULL REFERENCES public.branches(id),
+  auditor_name VARCHAR(128) NOT NULL,
+  inspection_date DATE NOT NULL,
+  inspection_type VARCHAR(64) NOT NULL,
+  total_items INT NOT NULL,
+  compliant_items INT NOT NULL,
+  score_percentage INT NOT NULL CHECK (score_percentage BETWEEN 0 AND 100),
+  status VARCHAR(32) NOT NULL,
+  summary_notes TEXT,
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS public.inspection_checklists (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  inspection_id UUID NOT NULL REFERENCES public.pharmacy_inspections(id) ON DELETE CASCADE,
+  category VARCHAR(64) NOT NULL,
+  item_description TEXT NOT NULL,
+  is_compliant BOOLEAN NOT NULL DEFAULT TRUE,
+  is_mandatory BOOLEAN NOT NULL DEFAULT TRUE,
+  notes TEXT,
+  photo_url TEXT
+);
+
+CREATE TABLE IF NOT EXISTS public.field_tasks_reports (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  branch_id UUID NOT NULL REFERENCES public.branches(id),
+  title VARCHAR(256) NOT NULL,
+  category VARCHAR(64) NOT NULL,
+  assigned_staff VARCHAR(128) NOT NULL,
+  timestamp VARCHAR(64) NOT NULL,
+  photo_url TEXT NOT NULL,
+  status VARCHAR(32) DEFAULT 'verified',
+  company_name VARCHAR(128),
+  notes TEXT,
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- 10. جدول ملفات وصلاحيات المستخدمين المرتبط بـ Supabase Auth (بدون أي كلمات مرور هنا)
+CREATE TABLE IF NOT EXISTS public.app_users (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  auth_user_id UUID UNIQUE REFERENCES auth.users(id) ON DELETE CASCADE,
+  employee_code VARCHAR(64) NOT NULL,
+  phone VARCHAR(32) NOT NULL DEFAULT '',
+  name VARCHAR(128) NOT NULL,
+  role VARCHAR(32) NOT NULL CHECK (role IN (
+    'system_admin',
+    'senior_management',
+    'marketing_manager',
+    'admin_staff',
+    'branch_user',
+    'company_promoter'
+  )),
+  job_title VARCHAR(128) NOT NULL DEFAULT '',
+  is_active BOOLEAN NOT NULL DEFAULT TRUE,
+  branch_id UUID REFERENCES public.branches(id) ON DELETE SET NULL,
+  branch_name VARCHAR(256),
+  branch_code VARCHAR(64),
+  company_id UUID,
+  company_name VARCHAR(128),
+  promoter_name VARCHAR(128),
+  permissions JSONB NOT NULL DEFAULT '{}'::jsonb,
+  auth_email VARCHAR(255) NOT NULL UNIQUE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  last_login_at TEXT,
+  notes TEXT
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_app_users_employee_code_lower
+  ON public.app_users (lower(trim(employee_code)));
+
+CREATE INDEX IF NOT EXISTS idx_branches_governorate ON public.branches(governorate);
+CREATE INDEX IF NOT EXISTS idx_bookings_branch_date ON public.space_bookings(branch_id, start_date, end_date);
+CREATE INDEX IF NOT EXISTS idx_events_branch ON public.marketing_events(branch_id, start_date);
+CREATE INDEX IF NOT EXISTS idx_inspections_branch ON public.pharmacy_inspections(branch_id);
+
+-- ============================================================================
+-- 2. Clean Pre-Existing Functions Safely (Prevents PostgreSQL 42P13 Return-Type Errors)
+-- ============================================================================
+
+DO $$
+DECLARE
+  v_fn RECORD;
+BEGIN
+  FOR v_fn IN
+    SELECT p.oid::regprocedure AS fn_sig
+    FROM pg_proc p
+    JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'public'
+      AND p.proname = ANY (ARRAY[
+        'safe_parse_jsonb',
+        'build_internal_auth_email',
+        'is_active_staff',
+        'can_manage_users',
+        'is_hq_staff',
+        'can_manage_branches',
+        'can_write_bookings',
+        'can_write_events',
+        'can_write_inspections',
+        'check_initial_admin_exists',
+        'bootstrap_first_admin',
+        'resolve_login_email',
+        'get_my_app_user_profile',
+        'admin_upsert_app_user',
+        'admin_toggle_app_user_active',
+        'admin_delete_app_user',
+        'admin_generate_branch_accounts',
+        'get_public_availability',
+        'track_event_request_by_number',
+        'submit_external_event_booking',
+        'submit_external_portal_booking',
+        'resubmit_rejected_external_event'
+      ])
+  LOOP
+    EXECUTE format('DROP FUNCTION IF EXISTS %s CASCADE;', v_fn.fn_sig);
+  END LOOP;
+END $$;
+
+-- ============================================================================
+-- 3. Internal Helper Functions for Auth, Email & Safe JSON Parsing
+-- ============================================================================
+
+CREATE OR REPLACE FUNCTION public.safe_parse_jsonb(p_text TEXT)
+RETURNS JSONB
+LANGUAGE plpgsql
+IMMUTABLE
+AS $$
+BEGIN
+  IF p_text IS NULL OR btrim(p_text) = '' OR left(btrim(p_text), 1) <> '{' THEN
+    RETURN '{}'::jsonb;
+  END IF;
+  RETURN p_text::jsonb;
+EXCEPTION WHEN OTHERS THEN
+  RETURN '{}'::jsonb;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.build_internal_auth_email(p_employee_code TEXT)
+RETURNS TEXT
+LANGUAGE plpgsql
+IMMUTABLE
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_clean TEXT;
+  v_slug TEXT;
+  v_hash TEXT;
+BEGIN
+  v_clean := lower(btrim(COALESCE(p_employee_code, 'user')));
+  v_slug := regexp_replace(v_clean, '[^a-z0-9_-]', '', 'g');
+  v_hash := substr(encode(digest(convert_to(v_clean, 'UTF8'), 'sha256'), 'hex'), 1, 8);
+  IF v_slug = '' THEN
+    v_slug := 'u';
+  END IF;
+  RETURN left(v_slug, 32) || '-' || v_hash || '@users.taygroup.local';
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.is_active_staff()
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT EXISTS (
+    SELECT 1
+    FROM public.app_users
+    WHERE auth_user_id = auth.uid()
+      AND is_active = TRUE
+  );
+$$;
+
+CREATE OR REPLACE FUNCTION public.can_manage_users()
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT EXISTS (
+    SELECT 1
+    FROM public.app_users
+    WHERE auth_user_id = auth.uid()
+      AND is_active = TRUE
+      AND (
+        role = 'system_admin'
+        OR COALESCE((permissions->>'canManageUsers')::boolean, FALSE)
+      )
+  );
+$$;
+
+CREATE OR REPLACE FUNCTION public.is_hq_staff()
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT EXISTS (
+    SELECT 1
+    FROM public.app_users
+    WHERE auth_user_id = auth.uid()
+      AND is_active = TRUE
+      AND role IN ('system_admin', 'senior_management', 'marketing_manager', 'admin_staff')
+  );
+$$;
+
+CREATE OR REPLACE FUNCTION public.can_manage_branches()
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT EXISTS (
+    SELECT 1
+    FROM public.app_users
+    WHERE auth_user_id = auth.uid()
+      AND is_active = TRUE
+      AND (
+        role IN ('system_admin', 'marketing_manager')
+        OR COALESCE((permissions->>'canManageBranches')::boolean, FALSE)
+      )
+  );
+$$;
+
+CREATE OR REPLACE FUNCTION public.can_write_bookings()
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT EXISTS (
+    SELECT 1
+    FROM public.app_users
+    WHERE auth_user_id = auth.uid()
+      AND is_active = TRUE
+      AND (
+        role IN ('system_admin', 'senior_management', 'marketing_manager', 'admin_staff')
+        OR COALESCE((permissions->>'canCreateEditBookings')::boolean, FALSE)
+        OR COALESCE((permissions->>'canPreliminaryApprove')::boolean, FALSE)
+        OR COALESCE((permissions->>'canFinalApprove')::boolean, FALSE)
+      )
+  );
+$$;
+
+CREATE OR REPLACE FUNCTION public.can_write_events()
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT EXISTS (
+    SELECT 1
+    FROM public.app_users
+    WHERE auth_user_id = auth.uid()
+      AND is_active = TRUE
+      AND (
+        role IN ('system_admin', 'senior_management', 'marketing_manager', 'admin_staff')
+        OR COALESCE((permissions->>'canManageEvents')::boolean, FALSE)
+        OR COALESCE((permissions->>'canPreliminaryApprove')::boolean, FALSE)
+        OR COALESCE((permissions->>'canFinalApprove')::boolean, FALSE)
+        OR COALESCE((permissions->>'canCheckInPromoter')::boolean, FALSE)
+      )
+  );
+$$;
+
+CREATE OR REPLACE FUNCTION public.can_write_inspections()
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT EXISTS (
+    SELECT 1
+    FROM public.app_users
+    WHERE auth_user_id = auth.uid()
+      AND is_active = TRUE
+      AND (
+        role IN ('system_admin', 'senior_management', 'marketing_manager', 'admin_staff')
+        OR COALESCE((permissions->>'canManageInspections')::boolean, FALSE)
+      )
+  );
+$$;
+
+-- ============================================================================
+-- 3. Strict Row Level Security (RLS) on All Tables
+--    - anon: SELECT ONLY on branches; ZERO direct INSERT/UPDATE/DELETE anywhere
+--    - authenticated: active Supabase Auth session mapped to public.app_users
+-- ============================================================================
+
+DO $$
+DECLARE
+  v_tbl TEXT;
+  v_pol RECORD;
+BEGIN
+  FOREACH v_tbl IN ARRAY ARRAY[
+    'branches',
+    'partner_companies',
+    'ad_spaces_inventory',
+    'space_bookings',
+    'marketing_events',
+    'event_promoters',
+    'pharmacy_inspections',
+    'inspection_checklists',
+    'field_tasks_reports',
+    'app_users'
+  ]
+  LOOP
+    EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY;', v_tbl);
+    FOR v_pol IN
+      SELECT policyname FROM pg_policies WHERE schemaname = 'public' AND tablename = v_tbl
+    LOOP
+      EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I;', v_pol.policyname, v_tbl);
+    END LOOP;
+  END LOOP;
+END $$;
+
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC;
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA public FROM anon;
+REVOKE SELECT ON
+  public.partner_companies,
+  public.ad_spaces_inventory,
+  public.space_bookings,
+  public.marketing_events,
+  public.event_promoters,
+  public.pharmacy_inspections,
+  public.inspection_checklists,
+  public.field_tasks_reports,
+  public.app_users
+FROM anon;
+
+GRANT SELECT ON public.branches TO anon;
+GRANT SELECT, INSERT, UPDATE, DELETE ON
+  public.branches,
+  public.partner_companies,
+  public.ad_spaces_inventory,
+  public.space_bookings,
+  public.marketing_events,
+  public.event_promoters,
+  public.pharmacy_inspections,
+  public.inspection_checklists,
+  public.field_tasks_reports
+TO authenticated;
+GRANT SELECT ON public.app_users TO authenticated;
+GRANT ALL ON ALL TABLES IN SCHEMA public TO service_role;
+
+-- 3.1 branches
+CREATE POLICY branches_public_read ON public.branches
+  FOR SELECT TO anon, authenticated USING (true);
+CREATE POLICY branches_staff_insert ON public.branches
+  FOR INSERT TO authenticated WITH CHECK (public.can_manage_branches() OR public.is_hq_staff());
+CREATE POLICY branches_staff_update ON public.branches
+  FOR UPDATE TO authenticated USING (public.can_manage_branches() OR public.is_hq_staff())
+  WITH CHECK (public.can_manage_branches() OR public.is_hq_staff());
+CREATE POLICY branches_staff_delete ON public.branches
+  FOR DELETE TO authenticated USING (public.can_manage_branches());
+
+-- 3.2 partner_companies
+CREATE POLICY companies_staff_read ON public.partner_companies
+  FOR SELECT TO authenticated USING (public.is_active_staff());
+CREATE POLICY companies_staff_write ON public.partner_companies
+  FOR INSERT TO authenticated WITH CHECK (public.is_hq_staff() OR public.can_write_bookings() OR public.can_write_events());
+CREATE POLICY companies_staff_update ON public.partner_companies
+  FOR UPDATE TO authenticated USING (public.is_hq_staff() OR public.can_write_bookings() OR public.can_write_events())
+  WITH CHECK (public.is_hq_staff() OR public.can_write_bookings() OR public.can_write_events());
+CREATE POLICY companies_staff_delete ON public.partner_companies
+  FOR DELETE TO authenticated USING (public.is_hq_staff());
+
+-- 3.3 ad_spaces_inventory
+CREATE POLICY slots_staff_read ON public.ad_spaces_inventory
+  FOR SELECT TO authenticated USING (public.is_active_staff());
+CREATE POLICY slots_staff_write ON public.ad_spaces_inventory
+  FOR INSERT TO authenticated WITH CHECK (public.can_write_bookings() OR public.can_manage_branches());
+CREATE POLICY slots_staff_update ON public.ad_spaces_inventory
+  FOR UPDATE TO authenticated USING (public.can_write_bookings() OR public.can_manage_branches())
+  WITH CHECK (public.can_write_bookings() OR public.can_manage_branches());
+CREATE POLICY slots_staff_delete ON public.ad_spaces_inventory
+  FOR DELETE TO authenticated USING (public.is_hq_staff());
+
+-- 3.4 space_bookings
+CREATE POLICY bookings_staff_read ON public.space_bookings
+  FOR SELECT TO authenticated USING (public.is_active_staff());
+CREATE POLICY bookings_staff_write ON public.space_bookings
+  FOR INSERT TO authenticated WITH CHECK (public.can_write_bookings());
+CREATE POLICY bookings_staff_update ON public.space_bookings
+  FOR UPDATE TO authenticated USING (public.can_write_bookings())
+  WITH CHECK (public.can_write_bookings());
+CREATE POLICY bookings_staff_delete ON public.space_bookings
+  FOR DELETE TO authenticated USING (public.is_hq_staff());
+
+-- 3.5 marketing_events
+CREATE POLICY events_staff_read ON public.marketing_events
+  FOR SELECT TO authenticated USING (public.is_active_staff());
+CREATE POLICY events_staff_insert ON public.marketing_events
+  FOR INSERT TO authenticated WITH CHECK (public.is_hq_staff() OR public.can_write_events());
+CREATE POLICY events_staff_update ON public.marketing_events
+  FOR UPDATE TO authenticated USING (public.can_write_events())
+  WITH CHECK (public.can_write_events());
+CREATE POLICY events_staff_delete ON public.marketing_events
+  FOR DELETE TO authenticated USING (public.is_hq_staff());
+
+-- 3.6 event_promoters
+CREATE POLICY promoters_staff_read ON public.event_promoters
+  FOR SELECT TO authenticated USING (public.is_active_staff());
+CREATE POLICY promoters_staff_insert ON public.event_promoters
+  FOR INSERT TO authenticated WITH CHECK (public.can_write_events());
+CREATE POLICY promoters_staff_update ON public.event_promoters
+  FOR UPDATE TO authenticated USING (public.can_write_events())
+  WITH CHECK (public.can_write_events());
+CREATE POLICY promoters_staff_delete ON public.event_promoters
+  FOR DELETE TO authenticated USING (public.is_hq_staff());
+
+-- 3.7 pharmacy_inspections
+CREATE POLICY inspections_staff_read ON public.pharmacy_inspections
+  FOR SELECT TO authenticated USING (public.is_active_staff());
+CREATE POLICY inspections_staff_insert ON public.pharmacy_inspections
+  FOR INSERT TO authenticated WITH CHECK (public.can_write_inspections());
+CREATE POLICY inspections_staff_update ON public.pharmacy_inspections
+  FOR UPDATE TO authenticated USING (public.can_write_inspections())
+  WITH CHECK (public.can_write_inspections());
+CREATE POLICY inspections_staff_delete ON public.pharmacy_inspections
+  FOR DELETE TO authenticated USING (public.is_hq_staff());
+
+-- 3.8 inspection_checklists
+CREATE POLICY checklists_staff_read ON public.inspection_checklists
+  FOR SELECT TO authenticated USING (public.is_active_staff());
+CREATE POLICY checklists_staff_insert ON public.inspection_checklists
+  FOR INSERT TO authenticated WITH CHECK (public.can_write_inspections());
+CREATE POLICY checklists_staff_update ON public.inspection_checklists
+  FOR UPDATE TO authenticated USING (public.can_write_inspections())
+  WITH CHECK (public.can_write_inspections());
+CREATE POLICY checklists_staff_delete ON public.inspection_checklists
+  FOR DELETE TO authenticated USING (public.is_hq_staff() OR public.can_write_inspections());
+
+-- 3.9 field_tasks_reports
+CREATE POLICY reports_staff_read ON public.field_tasks_reports
+  FOR SELECT TO authenticated USING (public.is_active_staff());
+CREATE POLICY reports_staff_insert ON public.field_tasks_reports
+  FOR INSERT TO authenticated WITH CHECK (public.is_active_staff());
+CREATE POLICY reports_staff_update ON public.field_tasks_reports
+  FOR UPDATE TO authenticated USING (public.is_active_staff())
+  WITH CHECK (public.is_active_staff());
+CREATE POLICY reports_staff_delete ON public.field_tasks_reports
+  FOR DELETE TO authenticated USING (public.is_hq_staff());
+
+-- 3.10 app_users (direct writes blocked — all mutations happen strictly via SECURITY DEFINER RPCs)
+CREATE POLICY app_users_read_self_or_admin ON public.app_users
+  FOR SELECT TO authenticated
+  USING (auth_user_id = auth.uid() OR public.can_manage_users());
+CREATE POLICY app_users_block_direct_insert ON public.app_users
+  FOR INSERT TO authenticated WITH CHECK (FALSE);
+CREATE POLICY app_users_block_direct_update ON public.app_users
+  FOR UPDATE TO authenticated USING (FALSE) WITH CHECK (FALSE);
+CREATE POLICY app_users_block_direct_delete ON public.app_users
+  FOR DELETE TO authenticated USING (FALSE);
+
+-- ============================================================================
+-- 4. Storage Bucket Policies (tay-media)
+-- ============================================================================
+
+INSERT INTO storage.buckets (id, name, public)
+VALUES ('tay-media', 'tay-media', TRUE)
+ON CONFLICT (id) DO UPDATE SET public = TRUE;
+
+DROP POLICY IF EXISTS tay_media_public_read ON storage.objects;
+DROP POLICY IF EXISTS tay_media_staff_insert ON storage.objects;
+DROP POLICY IF EXISTS tay_media_staff_update ON storage.objects;
+DROP POLICY IF EXISTS tay_media_staff_delete ON storage.objects;
+DROP POLICY IF EXISTS tay_media_anon_artworks_insert ON storage.objects;
+
+CREATE POLICY tay_media_public_read ON storage.objects
+  FOR SELECT TO anon, authenticated
+  USING (bucket_id = 'tay-media');
+
+CREATE POLICY tay_media_staff_insert ON storage.objects
+  FOR INSERT TO authenticated
+  WITH CHECK (bucket_id = 'tay-media' AND public.is_active_staff());
+
+CREATE POLICY tay_media_staff_update ON storage.objects
+  FOR UPDATE TO authenticated
+  USING (bucket_id = 'tay-media' AND public.is_active_staff())
+  WITH CHECK (bucket_id = 'tay-media' AND public.is_active_staff());
+
+CREATE POLICY tay_media_staff_delete ON storage.objects
+  FOR DELETE TO authenticated
+  USING (bucket_id = 'tay-media' AND public.is_hq_staff());
+
+-- Allow external company portal visitors (?portal=) to upload artwork images only under artworks/
+CREATE POLICY tay_media_anon_artworks_insert ON storage.objects
+  FOR INSERT TO anon
+  WITH CHECK (
+    bucket_id = 'tay-media'
+    AND (storage.foldername(name))[1] = 'artworks'
+  );
+
+-- ============================================================================
+-- 5. Authentication, Bootstrap & Multi-Device User Management RPCs
+-- ============================================================================
+
+CREATE OR REPLACE FUNCTION public.check_initial_admin_exists()
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM public.app_users WHERE role = 'system_admin'
+  );
+$$;
+
+CREATE OR REPLACE FUNCTION public.bootstrap_first_admin(
+  p_name TEXT,
+  p_employee_code TEXT,
+  p_phone TEXT,
+  p_password TEXT
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions, auth
+AS $$
+DECLARE
+  v_name TEXT := btrim(COALESCE(p_name, ''));
+  v_code TEXT := btrim(COALESCE(p_employee_code, ''));
+  v_phone TEXT := btrim(COALESCE(p_phone, ''));
+  v_pass TEXT := btrim(COALESCE(p_password, ''));
+  v_email TEXT;
+  v_auth_id UUID;
+  v_user_id UUID;
+  v_permissions JSONB := jsonb_build_object(
+    'canManageUsers', TRUE,
+    'canViewOverview', TRUE,
+    'canViewAllBranches', TRUE,
+    'canManageBranches', TRUE,
+    'canViewRentals', TRUE,
+    'canCreateEditBookings', TRUE,
+    'canPreliminaryApprove', TRUE,
+    'canFinalApprove', TRUE,
+    'canViewEvents', TRUE,
+    'canManageEvents', TRUE,
+    'canViewInspections', TRUE,
+    'canManageInspections', TRUE,
+    'canCheckInPromoter', TRUE
+  );
+BEGIN
+  IF v_name = '' OR v_code = '' OR v_phone = '' THEN
+    RAISE EXCEPTION 'INVALID_INPUT';
+  END IF;
+  IF length(v_pass) < 8 THEN
+    RAISE EXCEPTION 'WEAK_PASSWORD';
+  END IF;
+
+  -- Atomic lock prevents concurrent first-admin creation race conditions
+  PERFORM pg_advisory_xact_lock(918273645);
+
+  IF EXISTS (SELECT 1 FROM public.app_users WHERE role = 'system_admin') THEN
+    RAISE EXCEPTION 'ADMIN_ALREADY_EXISTS';
+  END IF;
+
+  v_email := public.build_internal_auth_email(v_code);
+  v_auth_id := gen_random_uuid();
+  v_user_id := gen_random_uuid();
+
+  INSERT INTO auth.users (
+    instance_id,
+    id,
+    aud,
+    role,
+    email,
+    encrypted_password,
+    email_confirmed_at,
+    confirmation_token,
+    recovery_token,
+    email_change_token_new,
+    email_change,
+    raw_app_meta_data,
+    raw_user_meta_data,
+    created_at,
+    updated_at
+  ) VALUES (
+    '00000000-0000-0000-0000-000000000000',
+    v_auth_id,
+    'authenticated',
+    'authenticated',
+    v_email,
+    crypt(v_pass, gen_salt('bf')),
+    NOW(),
+    '',
+    '',
+    '',
+    '',
+    jsonb_build_object('provider', 'email', 'providers', jsonb_build_array('email'), 'app_role', 'system_admin'),
+    jsonb_build_object('name', v_name, 'employee_code', v_code, 'phone', v_phone),
+    NOW(),
+    NOW()
+  );
+
+  INSERT INTO auth.identities (
+    id,
+    user_id,
+    provider_id,
+    identity_data,
+    provider,
+    last_sign_in_at,
+    created_at,
+    updated_at
+  ) VALUES (
+    gen_random_uuid(),
+    v_auth_id,
+    v_auth_id::text,
+    jsonb_build_object('sub', v_auth_id::text, 'email', v_email, 'email_verified', TRUE, 'phone_verified', FALSE),
+    'email',
+    NOW(),
+    NOW(),
+    NOW()
+  );
+
+  INSERT INTO public.app_users (
+    id,
+    auth_user_id,
+    employee_code,
+    phone,
+    name,
+    role,
+    job_title,
+    is_active,
+    permissions,
+    auth_email,
+    created_at
+  ) VALUES (
+    v_user_id,
+    v_auth_id,
+    v_code,
+    v_phone,
+    v_name,
+    'system_admin',
+    'مدير النظام وتقنية المعلومات',
+    TRUE,
+    v_permissions,
+    v_email,
+    NOW()
+  );
+
+  RETURN jsonb_build_object(
+    'user_id', v_user_id,
+    'auth_email', v_email
+  );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.resolve_login_email(p_identifier TEXT)
+RETURNS TEXT
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_clean TEXT := lower(btrim(COALESCE(p_identifier, '')));
+  v_digits TEXT := regexp_replace(btrim(COALESCE(p_identifier, '')), '\s+', '', 'g');
+  v_email TEXT;
+BEGIN
+  IF v_clean = '' THEN
+    RETURN NULL;
+  END IF;
+
+  SELECT u.auth_email
+  INTO v_email
+  FROM public.app_users u
+  WHERE lower(btrim(u.employee_code)) = v_clean
+     OR (v_digits <> '' AND regexp_replace(u.phone, '\s+', '', 'g') = v_digits)
+     OR lower(btrim(COALESCE(u.branch_code, ''))) = v_clean
+     OR lower(btrim(u.auth_email)) = v_clean
+  LIMIT 1;
+
+  RETURN v_email;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.get_my_app_user_profile()
+RETURNS SETOF public.app_users
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_uid UUID := auth.uid();
+BEGIN
+  IF v_uid IS NULL THEN
+    RETURN;
+  END IF;
+
+  UPDATE public.app_users
+  SET last_login_at = to_char(NOW() AT TIME ZONE 'Africa/Cairo', 'YYYY-MM-DD HH24:MI')
+  WHERE auth_user_id = v_uid
+    AND is_active = TRUE;
+
+  RETURN QUERY
+  SELECT *
+  FROM public.app_users
+  WHERE auth_user_id = v_uid
+  LIMIT 1;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.admin_upsert_app_user(
+  p_user_id UUID DEFAULT NULL,
+  p_employee_code TEXT DEFAULT '',
+  p_phone TEXT DEFAULT '',
+  p_password TEXT DEFAULT NULL,
+  p_name TEXT DEFAULT '',
+  p_role TEXT DEFAULT 'admin_staff',
+  p_job_title TEXT DEFAULT '',
+  p_is_active BOOLEAN DEFAULT TRUE,
+  p_branch_id UUID DEFAULT NULL,
+  p_branch_name TEXT DEFAULT NULL,
+  p_branch_code TEXT DEFAULT NULL,
+  p_company_name TEXT DEFAULT NULL,
+  p_promoter_name TEXT DEFAULT NULL,
+  p_permissions JSONB DEFAULT '{}'::jsonb,
+  p_notes TEXT DEFAULT NULL
+)
+RETURNS public.app_users
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions, auth
+AS $$
+DECLARE
+  v_code TEXT := btrim(COALESCE(p_employee_code, ''));
+  v_name TEXT := btrim(COALESCE(p_name, ''));
+  v_phone TEXT := btrim(COALESCE(p_phone, ''));
+  v_pass TEXT := btrim(COALESCE(p_password, ''));
+  v_email TEXT;
+  v_auth_id UUID;
+  v_existing public.app_users%ROWTYPE;
+  v_result public.app_users%ROWTYPE;
+  v_resolved_branch_id UUID := p_branch_id;
+BEGIN
+  IF NOT public.can_manage_users() THEN
+    RAISE EXCEPTION 'FORBIDDEN';
+  END IF;
+
+  IF v_code = '' OR v_name = '' THEN
+    RAISE EXCEPTION 'INVALID_USER_DATA';
+  END IF;
+
+  IF p_role NOT IN ('system_admin', 'senior_management', 'marketing_manager', 'admin_staff', 'branch_user', 'company_promoter') THEN
+    RAISE EXCEPTION 'INVALID_ROLE';
+  END IF;
+
+  IF v_resolved_branch_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM public.branches WHERE id = v_resolved_branch_id) THEN
+    v_resolved_branch_id := NULL;
+  END IF;
+
+  IF p_user_id IS NOT NULL THEN
+    SELECT * INTO v_existing FROM public.app_users WHERE id = p_user_id;
+  END IF;
+
+  IF v_existing.id IS NOT NULL THEN
+    -- Block deactivating or demoting self accidentally
+    IF v_existing.auth_user_id = auth.uid() AND (NOT p_is_active OR NOT COALESCE((p_permissions->>'canManageUsers')::boolean, TRUE)) THEN
+      RAISE EXCEPTION 'CANNOT_LOCK_SELF';
+    END IF;
+
+    IF v_pass <> '' THEN
+      IF length(v_pass) < 6 THEN
+        RAISE EXCEPTION 'WEAK_PASSWORD';
+      END IF;
+      UPDATE auth.users
+      SET encrypted_password = crypt(v_pass, gen_salt('bf')),
+          updated_at = NOW()
+      WHERE id = v_existing.auth_user_id;
+    END IF;
+
+    UPDATE auth.users
+    SET banned_until = CASE WHEN p_is_active THEN NULL ELSE '9999-12-31 23:59:59+00'::timestamptz END,
+        raw_user_meta_data = jsonb_build_object('name', v_name, 'employee_code', v_code, 'phone', v_phone),
+        updated_at = NOW()
+    WHERE id = v_existing.auth_user_id;
+
+    UPDATE public.app_users
+    SET employee_code = v_code,
+        phone = v_phone,
+        name = v_name,
+        role = p_role,
+        job_title = btrim(COALESCE(p_job_title, '')),
+        is_active = COALESCE(p_is_active, TRUE),
+        branch_id = v_resolved_branch_id,
+        branch_name = NULLIF(btrim(COALESCE(p_branch_name, '')), ''),
+        branch_code = NULLIF(btrim(COALESCE(p_branch_code, '')), ''),
+        company_name = NULLIF(btrim(COALESCE(p_company_name, '')), ''),
+        promoter_name = NULLIF(btrim(COALESCE(p_promoter_name, '')), ''),
+        permissions = COALESCE(p_permissions, '{}'::jsonb),
+        notes = NULLIF(btrim(COALESCE(p_notes, '')), '')
+    WHERE id = v_existing.id
+    RETURNING * INTO v_result;
+
+    RETURN v_result;
+  ELSE
+    IF length(v_pass) < 6 THEN
+      RAISE EXCEPTION 'WEAK_PASSWORD';
+    END IF;
+
+    v_email := public.build_internal_auth_email(v_code);
+    v_auth_id := gen_random_uuid();
+
+    INSERT INTO auth.users (
+      instance_id,
+      id,
+      aud,
+      role,
+      email,
+      encrypted_password,
+      email_confirmed_at,
+      confirmation_token,
+      recovery_token,
+      email_change_token_new,
+      email_change,
+      banned_until,
+      raw_app_meta_data,
+      raw_user_meta_data,
+      created_at,
+      updated_at
+    ) VALUES (
+      '00000000-0000-0000-0000-000000000000',
+      v_auth_id,
+      'authenticated',
+      'authenticated',
+      v_email,
+      crypt(v_pass, gen_salt('bf')),
+      NOW(),
+      '',
+      '',
+      '',
+      '',
+      CASE WHEN COALESCE(p_is_active, TRUE) THEN NULL ELSE '9999-12-31 23:59:59+00'::timestamptz END,
+      jsonb_build_object('provider', 'email', 'providers', jsonb_build_array('email'), 'app_role', p_role),
+      jsonb_build_object('name', v_name, 'employee_code', v_code, 'phone', v_phone),
+      NOW(),
+      NOW()
+    );
+
+    INSERT INTO auth.identities (
+      id,
+      user_id,
+      provider_id,
+      identity_data,
+      provider,
+      last_sign_in_at,
+      created_at,
+      updated_at
+    ) VALUES (
+      gen_random_uuid(),
+      v_auth_id,
+      v_auth_id::text,
+      jsonb_build_object('sub', v_auth_id::text, 'email', v_email, 'email_verified', TRUE, 'phone_verified', FALSE),
+      'email',
+      NOW(),
+      NOW(),
+      NOW()
+    );
+
+    INSERT INTO public.app_users (
+      id,
+      auth_user_id,
+      employee_code,
+      phone,
+      name,
+      role,
+      job_title,
+      is_active,
+      branch_id,
+      branch_name,
+      branch_code,
+      company_name,
+      promoter_name,
+      permissions,
+      auth_email,
+      notes
+    ) VALUES (
+      COALESCE(p_user_id, gen_random_uuid()),
+      v_auth_id,
+      v_code,
+      v_phone,
+      v_name,
+      p_role,
+      btrim(COALESCE(p_job_title, '')),
+      COALESCE(p_is_active, TRUE),
+      v_resolved_branch_id,
+      NULLIF(btrim(COALESCE(p_branch_name, '')), ''),
+      NULLIF(btrim(COALESCE(p_branch_code, '')), ''),
+      NULLIF(btrim(COALESCE(p_company_name, '')), ''),
+      NULLIF(btrim(COALESCE(p_promoter_name, '')), ''),
+      COALESCE(p_permissions, '{}'::jsonb),
+      v_email,
+      NULLIF(btrim(COALESCE(p_notes, '')), '')
+    )
+    RETURNING * INTO v_result;
+
+    RETURN v_result;
+  END IF;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.admin_toggle_app_user_active(p_user_id UUID)
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, auth
+AS $$
+DECLARE
+  v_user public.app_users%ROWTYPE;
+  v_next BOOLEAN;
+BEGIN
+  IF NOT public.can_manage_users() THEN
+    RAISE EXCEPTION 'FORBIDDEN';
+  END IF;
+
+  SELECT * INTO v_user FROM public.app_users WHERE id = p_user_id;
+  IF v_user.id IS NULL THEN
+    RAISE EXCEPTION 'USER_NOT_FOUND';
+  END IF;
+  IF v_user.auth_user_id = auth.uid() THEN
+    RAISE EXCEPTION 'CANNOT_LOCK_SELF';
+  END IF;
+
+  v_next := NOT v_user.is_active;
+
+  UPDATE public.app_users SET is_active = v_next WHERE id = p_user_id;
+  UPDATE auth.users
+  SET banned_until = CASE WHEN v_next THEN NULL ELSE '9999-12-31 23:59:59+00'::timestamptz END,
+      updated_at = NOW()
+  WHERE id = v_user.auth_user_id;
+
+  RETURN v_next;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.admin_delete_app_user(p_user_id UUID)
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, auth
+AS $$
+DECLARE
+  v_user public.app_users%ROWTYPE;
+BEGIN
+  IF NOT public.can_manage_users() THEN
+    RAISE EXCEPTION 'FORBIDDEN';
+  END IF;
+
+  SELECT * INTO v_user FROM public.app_users WHERE id = p_user_id;
+  IF v_user.id IS NULL THEN
+    RETURN TRUE;
+  END IF;
+  IF v_user.auth_user_id = auth.uid() THEN
+    RAISE EXCEPTION 'CANNOT_DELETE_SELF';
+  END IF;
+
+  DELETE FROM public.app_users WHERE id = p_user_id;
+  IF v_user.auth_user_id IS NOT NULL THEN
+    DELETE FROM auth.users WHERE id = v_user.auth_user_id;
+  END IF;
+
+  RETURN TRUE;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.admin_generate_branch_accounts(p_initial_password TEXT)
+RETURNS INT
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions, auth
+AS $$
+DECLARE
+  v_pass TEXT := btrim(COALESCE(p_initial_password, ''));
+  v_branch RECORD;
+  v_created INT := 0;
+  v_auth_id UUID;
+  v_email TEXT;
+  v_encrypted TEXT;
+  v_branch_perms JSONB := jsonb_build_object(
+    'canManageUsers', FALSE,
+    'canViewOverview', FALSE,
+    'canViewAllBranches', FALSE,
+    'canManageBranches', FALSE,
+    'canViewRentals', TRUE,
+    'canCreateEditBookings', FALSE,
+    'canPreliminaryApprove', FALSE,
+    'canFinalApprove', FALSE,
+    'canViewEvents', TRUE,
+    'canManageEvents', FALSE,
+    'canViewInspections', TRUE,
+    'canManageInspections', FALSE,
+    'canCheckInPromoter', FALSE
+  );
+BEGIN
+  IF NOT public.can_manage_users() THEN
+    RAISE EXCEPTION 'FORBIDDEN';
+  END IF;
+  IF length(v_pass) < 8 THEN
+    RAISE EXCEPTION 'WEAK_PASSWORD';
+  END IF;
+
+  v_encrypted := crypt(v_pass, gen_salt('bf'));
+
+  FOR v_branch IN
+    SELECT id, code, name, phone
+    FROM public.branches
+    ORDER BY code ASC
+  LOOP
+    IF EXISTS (
+      SELECT 1 FROM public.app_users
+      WHERE lower(trim(employee_code)) = lower(trim(v_branch.code))
+    ) THEN
+      CONTINUE;
+    END IF;
+
+    v_email := public.build_internal_auth_email(v_branch.code);
+    v_auth_id := gen_random_uuid();
+
+    INSERT INTO auth.users (
+      instance_id,
+      id,
+      aud,
+      role,
+      email,
+      encrypted_password,
+      email_confirmed_at,
+      confirmation_token,
+      recovery_token,
+      email_change_token_new,
+      email_change,
+      raw_app_meta_data,
+      raw_user_meta_data,
+      created_at,
+      updated_at
+    ) VALUES (
+      '00000000-0000-0000-0000-000000000000',
+      v_auth_id,
+      'authenticated',
+      'authenticated',
+      v_email,
+      v_encrypted,
+      NOW(),
+      '',
+      '',
+      '',
+      '',
+      jsonb_build_object('provider', 'email', 'providers', jsonb_build_array('email'), 'app_role', 'branch_user'),
+      jsonb_build_object('name', 'مدير ' || v_branch.name, 'employee_code', v_branch.code),
+      NOW(),
+      NOW()
+    );
+
+    INSERT INTO auth.identities (
+      id,
+      user_id,
+      provider_id,
+      identity_data,
+      provider,
+      last_sign_in_at,
+      created_at,
+      updated_at
+    ) VALUES (
+      gen_random_uuid(),
+      v_auth_id,
+      v_auth_id::text,
+      jsonb_build_object('sub', v_auth_id::text, 'email', v_email, 'email_verified', TRUE, 'phone_verified', FALSE),
+      'email',
+      NOW(),
+      NOW(),
+      NOW()
+    );
+
+    INSERT INTO public.app_users (
+      id,
+      auth_user_id,
+      employee_code,
+      phone,
+      name,
+      role,
+      job_title,
+      is_active,
+      branch_id,
+      branch_name,
+      branch_code,
+      permissions,
+      auth_email,
+      notes
+    ) VALUES (
+      gen_random_uuid(),
+      v_auth_id,
+      v_branch.code,
+      COALESCE(NULLIF(btrim(v_branch.phone), ''), ''),
+      'مدير ' || v_branch.name,
+      'branch_user',
+      'حساب فرع (' || v_branch.code || ')',
+      TRUE,
+      v_branch.id,
+      v_branch.name,
+      v_branch.code,
+      v_branch_perms,
+      v_email,
+      'حساب فرع لمعرفة إيفينتات الفرع ومراجعة أدوات وقرارات التفتيش الصيدلي وصور وأماكن الإيجارات فقط'
+    );
+
+    v_created := v_created + 1;
+  END LOOP;
+
+  RETURN v_created;
+END;
+$$;
+
+-- ============================================================================
+-- 6. Public External Booking & Portal RPCs (All 5 Functions for anon & staff)
+-- ============================================================================
+
+-- 6.1 Fetch only busy branch/date availability ranges without exposing partner PII or contracts
+CREATE OR REPLACE FUNCTION public.get_public_availability()
+RETURNS JSONB
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_event_ranges JSONB;
+  v_space_ranges JSONB;
+BEGIN
+  SELECT COALESCE(jsonb_agg(item), '[]'::jsonb)
+  INTO v_event_ranges
+  FROM (
+    SELECT jsonb_build_object(
+      'branch_id', COALESCE(NULLIF(public.safe_parse_jsonb(e.notes)->>'sellingBranchId', ''), e.branch_id::text),
+      'branch_name', COALESCE(public.safe_parse_jsonb(e.notes)->>'branchName', b.name, ''),
+      'start_date', e.start_date::text,
+      'end_date', e.end_date::text,
+      'approval_status', COALESCE(public.safe_parse_jsonb(e.notes)->>'approvalStatus', 'approved')
+    ) AS item
+    FROM public.marketing_events e
+    LEFT JOIN public.branches b ON b.id = e.branch_id
+    WHERE e.scope = 'internal_branch'
+      AND COALESCE(public.safe_parse_jsonb(e.notes)->>'approvalStatus', 'approved') IN ('approved', 'preliminary_approved')
+  ) sub;
+
+  SELECT COALESCE(jsonb_agg(item), '[]'::jsonb)
+  INTO v_space_ranges
+  FROM (
+    SELECT jsonb_build_object(
+      'branch_id', s.branch_id::text,
+      'space_id', COALESCE(s.space_id::text, ''),
+      'space_type', s.space_type,
+      'start_date', s.start_date::text,
+      'end_date', s.end_date::text,
+      'status', s.status
+    ) AS item
+    FROM public.space_bookings s
+    WHERE s.status IN ('active', 'confirmed')
+  ) sub;
+
+  RETURN jsonb_build_object(
+    'event_ranges', v_event_ranges,
+    'space_ranges', v_space_ranges
+  );
+END;
+$$;
+
+-- 6.2 Track external booking request by reference number or requester phone
+CREATE OR REPLACE FUNCTION public.track_event_request_by_number(p_request_number TEXT)
+RETURNS TABLE (
+  id UUID,
+  title VARCHAR,
+  scope VARCHAR,
+  branch_id UUID,
+  company_id UUID,
+  start_date DATE,
+  end_date DATE,
+  promoter_count INT,
+  target_sales_revenue DECIMAL,
+  actual_sales_revenue DECIMAL,
+  status VARCHAR,
+  notes TEXT,
+  created_at TIMESTAMPTZ
+)
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_q TEXT := lower(btrim(COALESCE(p_request_number, '')));
+  v_digits TEXT := regexp_replace(btrim(COALESCE(p_request_number, '')), '[^0-9]', '', 'g');
+BEGIN
+  IF length(v_q) < 3 THEN
+    RETURN;
+  END IF;
+
+  RETURN QUERY
+  SELECT
+    e.id,
+    e.title,
+    e.scope,
+    e.branch_id,
+    e.company_id,
+    e.start_date,
+    e.end_date,
+    e.promoter_count,
+    e.target_sales_revenue,
+    e.actual_sales_revenue,
+    e.status,
+    e.notes,
+    e.created_at
+  FROM public.marketing_events e
+  WHERE lower(btrim(COALESCE(public.safe_parse_jsonb(e.notes)->>'requestNumber', ''))) = v_q
+     OR (
+       length(v_digits) >= 8
+       AND regexp_replace(COALESCE(public.safe_parse_jsonb(e.notes)->>'requesterPhone', ''), '[^0-9]', '', 'g') = v_digits
+     )
+  ORDER BY e.created_at DESC
+  LIMIT 30;
+END;
+$$;
+
+-- 6.3 Submit external event booking (?booking=) without granting anon direct INSERT privileges
+CREATE OR REPLACE FUNCTION public.submit_external_event_booking(p_payload JSONB)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_req_number TEXT := btrim(COALESCE(p_payload->>'requestNumber', ''));
+  v_scope TEXT := btrim(COALESCE(p_payload->>'scope', 'internal_branch'));
+  v_company_name TEXT := left(btrim(COALESCE(p_payload->>'companyName', '')), 128);
+  v_contact_person TEXT := left(btrim(COALESCE(p_payload->>'contactPerson', 'منسق الفعاليات')), 128);
+  v_contact_phone TEXT := left(btrim(COALESCE(p_payload->>'contactPhone', '')), 32);
+  v_contact_email TEXT := left(btrim(COALESCE(p_payload->>'contactEmail', '')), 128);
+  v_title TEXT := left(btrim(COALESCE(p_payload->>'title', 'فعالية ترويجية')), 256);
+  v_company_id UUID;
+  v_item JSONB;
+  v_branch_id UUID;
+  v_branch_name TEXT;
+  v_raw_branch_id TEXT;
+  v_start DATE;
+  v_end DATE;
+  v_notes JSONB;
+  v_created INT := 0;
+  v_fallback_branch_id UUID;
+  v_submitted_date TEXT := COALESCE(NULLIF(p_payload->>'bookingSubmittedDate', ''), to_char(CURRENT_DATE, 'YYYY-MM-DD'));
+BEGIN
+  IF v_company_name = '' OR v_contact_phone = '' OR v_title = '' THEN
+    RAISE EXCEPTION 'MISSING_REQUIRED_FIELDS';
+  END IF;
+  IF v_scope NOT IN ('internal_branch', 'outdoor_campaign') THEN
+    RAISE EXCEPTION 'INVALID_SCOPE';
+  END IF;
+  IF jsonb_typeof(p_payload->'branches') <> 'array' OR jsonb_array_length(p_payload->'branches') = 0 THEN
+    RAISE EXCEPTION 'MISSING_BRANCHES';
+  END IF;
+
+  IF v_req_number = '' THEN
+    v_req_number := 'TAY-EVT-' || to_char(NOW(), 'YYMMDD') || '-' || substr(replace(gen_random_uuid()::text, '-', ''), 1, 5);
+  END IF;
+
+  -- Resolve or create partner company without overwriting existing records
+  SELECT id INTO v_company_id
+  FROM public.partner_companies
+  WHERE lower(btrim(name)) = lower(v_company_name)
+  LIMIT 1;
+
+  IF v_company_id IS NULL THEN
+    v_company_id := gen_random_uuid();
+    INSERT INTO public.partner_companies (
+      id, name, brand_category, contact_person, phone, email, portal_access_code
+    ) VALUES (
+      v_company_id,
+      v_company_name,
+      'مستحضرات تجميل وعناية',
+      v_contact_person,
+      NULLIF(v_contact_phone, ''),
+      NULLIF(v_contact_email, ''),
+      'PORTAL-' || upper(substr(v_company_id::text, 1, 8))
+    );
+  END IF;
+
+  SELECT id INTO v_fallback_branch_id FROM public.branches ORDER BY code ASC LIMIT 1;
+
+  FOR v_item IN SELECT * FROM jsonb_array_elements(p_payload->'branches')
+  LOOP
+    v_raw_branch_id := btrim(COALESCE(v_item->>'branchId', ''));
+    v_branch_name := COALESCE(NULLIF(btrim(v_item->>'branchName'), ''), 'فرع طاي جروب');
+    v_start := COALESCE(NULLIF(v_item->>'startDate', '')::date, CURRENT_DATE);
+    v_end := GREATEST(v_start, COALESCE(NULLIF(v_item->>'endDate', '')::date, v_start));
+
+    v_branch_id := NULL;
+    IF v_raw_branch_id IN ('EVENT', 'MAIN') THEN
+      v_branch_id := v_fallback_branch_id;
+    ELSE
+      SELECT id, name INTO v_branch_id, v_branch_name
+      FROM public.branches
+      WHERE id::text = v_raw_branch_id OR upper(code) = upper(v_raw_branch_id)
+      LIMIT 1;
+    END IF;
+
+    IF v_branch_id IS NULL THEN
+      RAISE EXCEPTION 'INVALID_BRANCH';
+    END IF;
+
+    v_notes := jsonb_strip_nulls(jsonb_build_object(
+      'userNotes', COALESCE(p_payload->>'notes', ''),
+      'eventType', CASE WHEN v_scope = 'outdoor_campaign' THEN 'outdoor_convoy' ELSE 'indoor_campaign' END,
+      'bookingSubmittedDate', v_submitted_date,
+      'targetMonth', EXTRACT(MONTH FROM v_start)::int,
+      'promotionalOfferTitle', NULLIF(p_payload->>'promotionalOfferTitle', ''),
+      'discountPercentage', p_payload->'discountPercentage',
+      'campaignType', NULLIF(p_payload->>'campaignType', ''),
+      'companyName', v_company_name,
+      'branchName', CASE WHEN v_raw_branch_id = 'EVENT' THEN 'Event' ELSE v_branch_name END,
+      'sellingBranchType', CASE WHEN v_raw_branch_id = 'EVENT' THEN 'event' WHEN v_raw_branch_id = 'MAIN' THEN 'main' ELSE 'branch' END,
+      'sellingBranchId', CASE WHEN v_raw_branch_id IN ('EVENT', 'MAIN') THEN v_raw_branch_id ELSE v_branch_id::text END,
+      'sellingBranchName', CASE WHEN v_raw_branch_id = 'EVENT' THEN 'Event' WHEN v_raw_branch_id = 'MAIN' THEN 'الرئيسي' ELSE v_branch_name END,
+      'availableItemsSummary', NULLIF(p_payload->>'availableItemsSummary', ''),
+      'availableItems', p_payload->'availableItems',
+      'grossProfitPercentage', p_payload->'grossProfitPercentage',
+      'approvalStatus', 'pending_approval',
+      'requestNumber', v_req_number,
+      'requesterName', v_contact_person,
+      'requesterPhone', v_contact_phone,
+      'requesterEmail', NULLIF(v_contact_email, ''),
+      'auditLog', jsonb_build_array(jsonb_build_object(
+        'id', 'aud-' || substr(replace(gen_random_uuid()::text, '-', ''), 1, 10),
+        'action', 'created',
+        'actorName', v_contact_person,
+        'actorRole', 'طلب حجز خارجي',
+        'toStatus', 'pending_approval',
+        'note', 'تم إرسال طلب حجز جديد عبر بوابة الحجز الخارجية برقم ' || v_req_number,
+        'timestamp', to_char(NOW() AT TIME ZONE 'Africa/Cairo', 'YYYY-MM-DD HH24:MI')
+      ))
+    ));
+
+    INSERT INTO public.marketing_events (
+      id,
+      title,
+      scope,
+      branch_id,
+      company_id,
+      start_date,
+      end_date,
+      promoter_count,
+      target_sales_revenue,
+      actual_sales_revenue,
+      status,
+      notes
+    ) VALUES (
+      gen_random_uuid(),
+      v_title,
+      v_scope,
+      v_branch_id,
+      v_company_id,
+      v_start,
+      v_end,
+      GREATEST(1, COALESCE((p_payload->>'promoterCount')::int, 1)),
+      GREATEST(0, COALESCE((p_payload->>'targetSalesRevenue')::numeric, 0)),
+      0,
+      'scheduled',
+      v_notes::text
+    );
+
+    v_created := v_created + 1;
+  END LOOP;
+
+  RETURN jsonb_build_object(
+    'request_number', v_req_number,
+    'created_count', v_created
+  );
+END;
+$$;
+
+-- 6.4 Submit external space/portal booking (?portal=) without direct anon table INSERT
+CREATE OR REPLACE FUNCTION public.submit_external_portal_booking(p_payload JSONB)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_req_number TEXT := btrim(COALESCE(p_payload->>'requestNumber', ''));
+  v_company_name TEXT := left(btrim(COALESCE(p_payload->>'companyName', '')), 128);
+  v_brand_cat TEXT := left(btrim(COALESCE(p_payload->>'brandCategory', 'مستحضرات تجميل وعناية')), 64);
+  v_contact_person TEXT := left(btrim(COALESCE(p_payload->>'contactPerson', 'مسؤول التعاقدات')), 128);
+  v_phone TEXT := left(btrim(COALESCE(p_payload->>'phone', '')), 32);
+  v_emails TEXT;
+  v_start DATE := COALESCE(NULLIF(p_payload->>'startDate', '')::date, CURRENT_DATE);
+  v_end DATE := GREATEST(v_start, COALESCE(NULLIF(p_payload->>'endDate', '')::date, v_start));
+  v_artwork TEXT := NULLIF(btrim(COALESCE(p_payload->>'artworkUrl', '')), '');
+  v_notes TEXT := btrim(COALESCE(p_payload->>'notes', ''));
+  v_company_id UUID;
+  v_item JSONB;
+  v_branch_id UUID;
+  v_branch_name TEXT;
+  v_raw_branch TEXT;
+  v_space_uuid UUID;
+  v_raw_space TEXT;
+  v_contract_num TEXT;
+  v_idx INT := 0;
+  v_event_notes JSONB;
+BEGIN
+  IF v_company_name = '' OR v_phone = '' THEN
+    RAISE EXCEPTION 'MISSING_REQUIRED_FIELDS';
+  END IF;
+  IF jsonb_typeof(p_payload->'items') <> 'array' OR jsonb_array_length(p_payload->'items') = 0 THEN
+    RAISE EXCEPTION 'MISSING_ITEMS';
+  END IF;
+
+  IF v_req_number = '' THEN
+    v_req_number := 'REQ-' || to_char(NOW(), 'YYMMDD') || '-' || substr(replace(gen_random_uuid()::text, '-', ''), 1, 5);
+  END IF;
+
+  SELECT string_agg(val, ', ')
+  INTO v_emails
+  FROM jsonb_array_elements_text(COALESCE(p_payload->'approvedEmails', '[]'::jsonb)) AS val;
+
+  SELECT id INTO v_company_id
+  FROM public.partner_companies
+  WHERE lower(btrim(name)) = lower(v_company_name)
+  LIMIT 1;
+
+  IF v_company_id IS NULL THEN
+    v_company_id := gen_random_uuid();
+    INSERT INTO public.partner_companies (
+      id, name, brand_category, contact_person, phone, email, portal_access_code
+    ) VALUES (
+      v_company_id,
+      v_company_name,
+      v_brand_cat,
+      v_contact_person,
+      NULLIF(v_phone, ''),
+      NULLIF(left(COALESCE(v_emails, ''), 128), ''),
+      'PORTAL-' || upper(substr(v_company_id::text, 1, 8))
+    );
+  END IF;
+
+  FOR v_item IN SELECT * FROM jsonb_array_elements(p_payload->'items')
+  LOOP
+    v_idx := v_idx + 1;
+    v_raw_branch := btrim(COALESCE(v_item->>'branchId', ''));
+    SELECT id, name INTO v_branch_id, v_branch_name
+    FROM public.branches
+    WHERE id::text = v_raw_branch OR upper(code) = upper(v_raw_branch)
+    LIMIT 1;
+
+    IF v_branch_id IS NULL THEN
+      RAISE EXCEPTION 'INVALID_BRANCH';
+    END IF;
+
+    v_raw_space := btrim(COALESCE(v_item->>'spaceId', ''));
+    v_space_uuid := NULL;
+    IF v_raw_space ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' THEN
+      SELECT id INTO v_space_uuid FROM public.ad_spaces_inventory WHERE id = v_raw_space::uuid LIMIT 1;
+    END IF;
+
+    v_contract_num := left(v_req_number || '-' || v_idx::text, 64);
+
+    INSERT INTO public.space_bookings (
+      id,
+      contract_number,
+      company_id,
+      branch_id,
+      space_id,
+      space_type,
+      start_date,
+      end_date,
+      agreed_price,
+      booking_source,
+      status,
+      artwork_url,
+      notes
+    ) VALUES (
+      gen_random_uuid(),
+      v_contract_num,
+      v_company_id,
+      v_branch_id,
+      v_space_uuid,
+      left(btrim(COALESCE(v_item->>'spaceType', 'واجهة زجاجية')), 128),
+      v_start,
+      v_end,
+      GREATEST(0, COALESCE((v_item->>'agreedPrice')::numeric, 0)),
+      'company_portal',
+      'pending_approval',
+      v_artwork,
+      NULLIF(btrim(v_notes || CASE WHEN v_notes <> '' THEN ' | ' ELSE '' END || 'طلب رقم: ' || v_req_number), '')
+    );
+
+    IF COALESCE((v_item->>'includeIndoorEvent')::boolean, FALSE) OR COALESCE((v_item->>'includeOutdoorEvent')::boolean, FALSE) THEN
+      v_event_notes := jsonb_strip_nulls(jsonb_build_object(
+        'userNotes', v_notes,
+        'eventType', CASE WHEN COALESCE((v_item->>'includeOutdoorEvent')::boolean, FALSE) THEN 'outdoor_convoy' ELSE 'indoor_campaign' END,
+        'promotionalOfferTitle', NULLIF(p_payload->>'indoorOfferTitle', ''),
+        'discountPercentage', p_payload->'indoorDiscountPct',
+        'companyName', v_company_name,
+        'branchName', v_branch_name,
+        'approvalStatus', 'pending_approval',
+        'requestNumber', v_req_number,
+        'requesterName', v_contact_person,
+        'requesterPhone', v_phone
+      ));
+
+      INSERT INTO public.marketing_events (
+        id,
+        title,
+        scope,
+        branch_id,
+        company_id,
+        start_date,
+        end_date,
+        promoter_count,
+        target_sales_revenue,
+        actual_sales_revenue,
+        status,
+        notes
+      ) VALUES (
+        gen_random_uuid(),
+        left(CASE WHEN COALESCE((v_item->>'includeOutdoorEvent')::boolean, FALSE)
+          THEN 'إيفينت خارجي (بوابة الشركات): ' || v_company_name
+          ELSE 'إيفينت داخلي (بوابة الشركات): ' || v_company_name END, 256),
+        CASE WHEN COALESCE((v_item->>'includeOutdoorEvent')::boolean, FALSE) THEN 'outdoor_campaign' ELSE 'internal_branch' END,
+        v_branch_id,
+        v_company_id,
+        v_start,
+        v_end,
+        2,
+        0,
+        0,
+        'scheduled',
+        v_event_notes::text
+      );
+    END IF;
+  END LOOP;
+
+  RETURN jsonb_build_object(
+    'request_number', v_req_number,
+    'created_count', v_idx
+  );
+END;
+$$;
+
+-- 6.5 Resubmit rejected external event after choosing alternative branch/dates
+CREATE OR REPLACE FUNCTION public.resubmit_rejected_external_event(
+  p_event_id UUID,
+  p_branch_id TEXT,
+  p_branch_name TEXT,
+  p_start_date DATE,
+  p_end_date DATE,
+  p_customer_note TEXT DEFAULT NULL
+)
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_event public.marketing_events%ROWTYPE;
+  v_old_notes JSONB;
+  v_new_branch_id UUID;
+  v_new_branch_name TEXT := btrim(COALESCE(p_branch_name, ''));
+  v_safe_end DATE := GREATEST(p_start_date, COALESCE(p_end_date, p_start_date));
+  v_audit_arr JSONB;
+  v_new_notes JSONB;
+BEGIN
+  SELECT * INTO v_event FROM public.marketing_events WHERE id = p_event_id;
+  IF v_event.id IS NULL THEN
+    RAISE EXCEPTION 'EVENT_NOT_FOUND';
+  END IF;
+
+  v_old_notes := public.safe_parse_jsonb(v_event.notes);
+  IF COALESCE(v_old_notes->>'approvalStatus', '') <> 'rejected' THEN
+    RAISE EXCEPTION 'ONLY_REJECTED_EVENTS_CAN_RESUBMIT';
+  END IF;
+
+  SELECT id, name INTO v_new_branch_id, v_new_branch_name
+  FROM public.branches
+  WHERE id::text = btrim(COALESCE(p_branch_id, ''))
+     OR upper(code) = upper(btrim(COALESCE(p_branch_id, '')))
+  LIMIT 1;
+
+  IF v_new_branch_id IS NULL THEN
+    RAISE EXCEPTION 'INVALID_BRANCH';
+  END IF;
+
+  v_audit_arr := COALESCE(v_old_notes->'auditLog', '[]'::jsonb);
+  IF jsonb_typeof(v_audit_arr) <> 'array' THEN
+    v_audit_arr := '[]'::jsonb;
+  END IF;
+
+  v_audit_arr := v_audit_arr || jsonb_build_array(jsonb_build_object(
+    'id', 'aud-' || substr(replace(gen_random_uuid()::text, '-', ''), 1, 10),
+    'action', 'updated',
+    'actorName', COALESCE(NULLIF(v_old_notes->>'requesterName', ''), 'الشركة الطالبة'),
+    'actorRole', 'تعديل فرع/موعد بعد الاعتذار',
+    'fromStatus', 'rejected',
+    'toStatus', 'pending_approval',
+    'note', 'تم تعديل الحجز إلى ' || v_new_branch_name || ' (' || p_start_date::text || ' ← ' || v_safe_end::text || ')'
+      || CASE WHEN NULLIF(btrim(COALESCE(p_customer_note, '')), '') IS NOT NULL THEN ' - ' || btrim(p_customer_note) ELSE '' END,
+    'timestamp', to_char(NOW() AT TIME ZONE 'Africa/Cairo', 'YYYY-MM-DD HH24:MI')
+  ));
+
+  v_new_notes := v_old_notes || jsonb_build_object(
+    'branchName', v_new_branch_name,
+    'sellingBranchId', v_new_branch_id::text,
+    'sellingBranchName', v_new_branch_name,
+    'sellingBranchType', 'branch',
+    'approvalStatus', 'pending_approval',
+    'adminResponseNote', NULL,
+    'adminRespondedBy', NULL,
+    'adminRespondedAt', NULL,
+    'userNotes', CASE
+      WHEN NULLIF(btrim(COALESCE(p_customer_note, '')), '') IS NOT NULL
+        THEN trim(COALESCE(v_old_notes->>'userNotes', '') || E'\nتعديل العميل: ' || btrim(p_customer_note))
+      ELSE COALESCE(v_old_notes->>'userNotes', '')
+    END,
+    'auditLog', v_audit_arr
+  );
+
+  UPDATE public.marketing_events
+  SET branch_id = v_new_branch_id,
+      start_date = p_start_date,
+      end_date = v_safe_end,
+      status = 'scheduled',
+      notes = v_new_notes::text
+  WHERE id = p_event_id;
+
+  RETURN TRUE;
+END;
+$$;
+
+-- ============================================================================
+-- 7. Explicit RPC Execution Permissions
+-- ============================================================================
+
+REVOKE ALL ON FUNCTION
+  public.check_initial_admin_exists(),
+  public.bootstrap_first_admin(TEXT, TEXT, TEXT, TEXT),
+  public.resolve_login_email(TEXT),
+  public.get_my_app_user_profile(),
+  public.admin_upsert_app_user(UUID, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, BOOLEAN, UUID, TEXT, TEXT, TEXT, TEXT, JSONB, TEXT),
+  public.admin_toggle_app_user_active(UUID),
+  public.admin_delete_app_user(UUID),
+  public.admin_generate_branch_accounts(TEXT),
+  public.get_public_availability(),
+  public.track_event_request_by_number(TEXT),
+  public.submit_external_event_booking(JSONB),
+  public.submit_external_portal_booking(JSONB),
+  public.resubmit_rejected_external_event(UUID, TEXT, TEXT, DATE, DATE, TEXT)
+FROM PUBLIC;
+
+-- Public & Login Pre-Auth RPCs
+GRANT EXECUTE ON FUNCTION
+  public.check_initial_admin_exists(),
+  public.bootstrap_first_admin(TEXT, TEXT, TEXT, TEXT),
+  public.resolve_login_email(TEXT),
+  public.get_public_availability(),
+  public.track_event_request_by_number(TEXT),
+  public.submit_external_event_booking(JSONB),
+  public.submit_external_portal_booking(JSONB),
+  public.resubmit_rejected_external_event(UUID, TEXT, TEXT, DATE, DATE, TEXT)
+TO anon, authenticated;
+
+-- Authenticated Staff & Admin RPCs
+GRANT EXECUTE ON FUNCTION
+  public.get_my_app_user_profile(),
+  public.admin_upsert_app_user(UUID, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, BOOLEAN, UUID, TEXT, TEXT, TEXT, TEXT, JSONB, TEXT),
+  public.admin_toggle_app_user_active(UUID),
+  public.admin_delete_app_user(UUID),
+  public.admin_generate_branch_accounts(TEXT)
+TO authenticated;

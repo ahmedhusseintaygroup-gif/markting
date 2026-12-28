@@ -155,53 +155,6 @@ export const setSupabaseAnonKey = (key: string) => {
 
 let cachedClient: SupabaseClient | null = null;
 let lastClientKey = '';
-let proxyCooldownUntil = 0;
-let proxyReadyCache: { ready: boolean; checkedAt: number } | null = null;
-let proxyCheckInFlight: Promise<boolean> | null = null;
-
-const shouldBypassProxyTemporarily = (): boolean => Date.now() < proxyCooldownUntil;
-
-/**
- * التحقق الخفيف (بدون أي أسرار) مما إذا كان الخادم الوسيط مهيأً بمفتاح الخدمة،
- * لتفادي عشرات أخطاء 503 في المتصفح عند غياب الإعداد.
- */
-export const checkCloudProxyReady = async (forceRefresh = false): Promise<boolean> => {
-  if (typeof window === 'undefined') return false;
-  if (!forceRefresh && proxyReadyCache && Date.now() - proxyReadyCache.checkedAt < 30_000) {
-    return proxyReadyCache.ready;
-  }
-  if (!forceRefresh && proxyCheckInFlight) return proxyCheckInFlight;
-
-  proxyCheckInFlight = (async () => {
-    try {
-      const res = await fetch(`${window.location.origin}/api/cloud-status`, { cache: 'no-store' });
-      const contentType = (res.headers.get('content-type') || '').toLowerCase();
-      if (res.ok && contentType.includes('application/json')) {
-        const data = await res.json();
-        const ready = Boolean(data?.proxyReady);
-        proxyReadyCache = { ready, checkedAt: Date.now() };
-        if (!ready) {
-          proxyCooldownUntil = Date.now() + 30_000;
-        } else {
-          proxyCooldownUntil = 0;
-        }
-        return ready;
-      }
-      // استضافة ثابتة بدون سيرفر API
-      proxyReadyCache = { ready: false, checkedAt: Date.now() };
-      proxyCooldownUntil = Date.now() + 30_000;
-      return false;
-    } catch {
-      proxyReadyCache = { ready: false, checkedAt: Date.now() };
-      proxyCooldownUntil = Date.now() + 15_000;
-      return false;
-    } finally {
-      proxyCheckInFlight = null;
-    }
-  })();
-
-  return proxyCheckInFlight;
-};
 
 /**
  * تحويل أي خطأ تقني إلى رسالة واضحة ولطيفة للمستخدم والعميل بدون أي تفاصيل تقنية أو أسماء أنظمة أو روابط.
@@ -273,92 +226,17 @@ const formatSupabaseWriteError = (err: { message?: string; code?: string; status
 };
 
 /**
- * الجلب الذكي (Smart Fetch):
- * يوجه طلبات قاعدة البيانات مباشرة عبر صلاحيات RLS أو RPC المعتمدة بعد إغلاق البروكسي الوسيط غير المصادق.
+ * جلب مباشر مع تعطيل التخزين المؤقت لضمان حداثة البيانات واستقرار المصادقة
  */
-export const smartSupabaseFetch: typeof fetch = async (input, init) => {
-  const rawUrl =
-    typeof input === 'string'
-      ? input
-      : input instanceof URL
-        ? input.toString()
-        : input.url;
-
-  let pathAndQuery = '';
-  try {
-    const base = typeof window !== 'undefined' ? window.location.origin : DEFAULT_SUPABASE_URL;
-    const parsed = new URL(rawUrl, base);
-    pathAndQuery = parsed.pathname.replace(/^\/supabase-api/, '') + parsed.search;
-  } catch {
-    pathAndQuery = rawUrl;
-  }
-
-  const directUrl = `${DEFAULT_SUPABASE_URL}${pathAndQuery}`;
-
-  const fetchInit: RequestInit = {
+const directNoStoreFetch: typeof fetch = (input, init) => {
+  return fetch(input, {
     ...init,
     cache: 'no-store'
-  };
-
-  if (typeof window !== 'undefined' && !shouldBypassProxyTemporarily()) {
-    const proxyReady = await checkCloudProxyReady();
-    if (!proxyReady) {
-      return fetch(directUrl, fetchInit);
-    }
-    const proxyUrl = `${window.location.origin}/supabase-api${pathAndQuery}`;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const proxyRes = await fetch(proxyUrl, fetchInit);
-        const contentType = (proxyRes.headers.get('content-type') || '').toLowerCase();
-
-        // إذا رد البروكسي ببيانات API حقيقية (غير HTML) نعيد الاستجابة مباشرة
-        if (!contentType.includes('text/html')) {
-          if (proxyRes.status === 503) {
-            // إذا كان البروكسي غير مهيأ مؤقتاً (503) نسمح بالمحاولة المباشرة للطلب
-            if (attempt === 0) {
-              await new Promise(resolve => setTimeout(resolve, 250));
-              continue;
-            }
-            proxyCooldownUntil = Date.now() + 15_000;
-            break;
-          }
-          proxyCooldownUntil = 0;
-          // إعادة محاولة واحدة فقط لأخطاء البوابة المؤقتة (502/504)
-          if (attempt === 0 && (proxyRes.status === 502 || proxyRes.status === 504)) {
-            await new Promise(resolve => setTimeout(resolve, 350));
-            continue;
-          }
-          return proxyRes;
-        }
-
-        // خطأ مؤقت من البوابة بصيغة HTML (لا نعطّل البروكسي بسببه)
-        if (proxyRes.status >= 500) {
-          if (attempt === 0) {
-            await new Promise(resolve => setTimeout(resolve, 350));
-            continue;
-          }
-          return proxyRes;
-        }
-
-        // 404/200 بصيغة HTML يعني غالباً استضافة ثابتة بدون مسار /supabase-api
-        proxyCooldownUntil = Date.now() + 30_000;
-        break;
-      } catch {
-        if (attempt === 0) {
-          await new Promise(resolve => setTimeout(resolve, 350));
-          continue;
-        }
-        // خطأ شبكة مؤقت: نجرب الاتصال المباشر لهذا الطلب فقط دون تعطيل البروكسي
-        break;
-      }
-    }
-  }
-
-  return fetch(directUrl, fetchInit);
+  });
 };
 
 /**
- * عميل Supabase يستخدم الجلب الذكي
+ * عميل Supabase الموحد (REST + Auth + Realtime في مثيل واحد لتجنب تكرار GoTrueClient)
  */
 export const getSupabaseClient = (): SupabaseClient | null => {
   const { url, key } = getSupabaseConfig();
@@ -372,13 +250,18 @@ export const getSupabaseClient = (): SupabaseClient | null => {
   try {
     cachedClient = createClient(targetUrl, safeKey, {
       auth: {
-        persistSession: false,
-        autoRefreshToken: false,
+        persistSession: true,
+        autoRefreshToken: true,
         detectSessionInUrl: false,
-        storageKey: 'tay-group-supabase-main-auth'
+        storageKey: 'tay-group-supabase-auth'
+      },
+      realtime: {
+        params: {
+          eventsPerSecond: 10
+        }
       },
       global: {
-        fetch: smartSupabaseFetch
+        fetch: directNoStoreFetch
       }
     });
     lastClientKey = `${targetUrl}_${safeKey}`;
@@ -389,40 +272,22 @@ export const getSupabaseClient = (): SupabaseClient | null => {
   }
 };
 
-let cachedRealtimeClient: SupabaseClient | null = null;
-let lastRealtimeClientKey = '';
-
 /**
- * عميل Realtime مباشر عبر WebSocket (بدون البروكسي HTTP-only) للاستماع اللحظي لتغيرات الجداول
+ * إرجاع نفس العميل الموحد للاتصال اللحظي Realtime مع حمل توكن الجلسة المعتمدة
  */
 export const getSupabaseRealtimeClient = (): SupabaseClient | null => {
-  const { key } = getSupabaseConfig();
-  const safeKey = key || DEFAULT_SUPABASE_ANON_KEY;
-  const directUrl = DEFAULT_SUPABASE_URL;
+  return getSupabaseClient();
+};
 
-  if (cachedRealtimeClient && lastRealtimeClientKey === `${directUrl}_${safeKey}`) {
-    return cachedRealtimeClient;
-  }
-
+export const getAuthenticatedSessionReady = async (): Promise<boolean> => {
+  const client = getSupabaseClient();
+  if (!client) return false;
   try {
-    cachedRealtimeClient = createClient(directUrl, safeKey, {
-      auth: {
-        persistSession: false,
-        autoRefreshToken: false,
-        detectSessionInUrl: false,
-        storageKey: 'tay-group-supabase-realtime-auth'
-      },
-      realtime: {
-        params: {
-          eventsPerSecond: 10
-        }
-      }
-    });
-    lastRealtimeClientKey = `${directUrl}_${safeKey}`;
-    return cachedRealtimeClient;
-  } catch (err: any) {
-    console.warn('Supabase realtime client notice:', err?.message || err);
-    return null;
+    const { data, error } = await client.auth.getSession();
+    if (error) return false;
+    return Boolean(data?.session?.access_token);
+  } catch {
+    return false;
   }
 };
 
@@ -592,33 +457,7 @@ export const uploadImageToSupabase = async (
     const ext = 'jpg';
     const safeName = `${folder}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
 
-    // 1. الرفع المباشر عبر بروكسي Supabase Storage
-    if (!shouldBypassProxyTemporarily()) {
-      try {
-        const proxyEndpoint = `/supabase-api/storage/v1/object/${STORAGE_BUCKET}/${safeName}`;
-        const res = await fetch(proxyEndpoint, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'image/jpeg',
-            'x-upsert': 'true'
-          },
-          body: blob
-        });
-        const ct = (res.headers.get('content-type') || '').toLowerCase();
-        if (res.ok && !ct.includes('text/html')) {
-          proxyCooldownUntil = 0;
-          const publicUrl = `${DEFAULT_SUPABASE_URL}/storage/v1/object/public/${STORAGE_BUCKET}/${safeName}`;
-          return { url: publicUrl, isCloudStorage: true };
-        }
-        if (ct.includes('text/html') && res.status < 500) {
-          proxyCooldownUntil = Date.now() + 30_000;
-        }
-      } catch {
-        // نكمل للمحاولة التالية
-      }
-    }
-
-    // 2. محاولة الرفع باستخدام عميل Supabase المباشر
+    // الرفع المباشر باستخدام عميل Supabase الموحد وصلاحيات الجلسة المعتمدة أو مسار artworks للزوار
     const client = getSupabaseClient();
     if (client) {
       const { error: upErr } = await client.storage
@@ -631,7 +470,7 @@ export const uploadImageToSupabase = async (
       }
     }
 
-    // 3. في حال عدم توفر الشبكة، نعيد الصورة المضغوطة (DataURL) ليتم حفظها في حقل photo_url مباشرة
+    // في حال تعذر الرفع السحابي، نعيد الصورة المضغوطة (DataURL) كاحتياطي محلي
     return { url: dataUrl, isCloudStorage: false };
   } catch (err: any) {
     return new Promise((resolve) => {
@@ -1707,18 +1546,12 @@ export const deleteEventDetailedFromSupabase = async (
   if (!client) return { success: false, error: 'الخدمة غير متاحة حالياً. يرجى المحاولة بعد لحظات.' };
 
   try {
-    // التأكد من جاهزية الخادم الوسيط قبل الحذف حتى لا يرجع رد 204 صامت بدون حذف فعلي بسبب RLS
-    if (typeof window !== 'undefined') {
-      let ready = await checkCloudProxyReady();
-      if (!ready) {
-        ready = await checkCloudProxyReady(true);
-      }
-      if (!ready) {
-        return {
-          success: false,
-          error: 'تعذر حذف الفعالية لأن الاتصال بالخادم السحابي غير مهيأ حالياً. يرجى تحديث الصفحة والمحاولة مرة أخرى.'
-        };
-      }
+    const { data: sessionData } = await client.auth.getSession();
+    if (!sessionData?.session?.access_token) {
+      return {
+        success: false,
+        error: 'يرجى تسجيل الدخول بحساب معتمد أولاً لتنفيذ الحذف.'
+      };
     }
 
     const eventUuid = toDeterministicUuid(eventId, '4');
@@ -2984,4 +2817,400 @@ export const resubmitRejectedEventViaRpc = async (
     };
   }
 };
+
+// ============================================================================
+// منظومة المصادقة السحابية وإدارة الحسابات عبر الأجهزة (Supabase Auth + app_users)
+// ============================================================================
+
+const DEFAULT_USER_PERMISSIONS: SystemUser['permissions'] = {
+  canManageUsers: false,
+  canViewOverview: false,
+  canViewAllBranches: false,
+  canManageBranches: false,
+  canViewRentals: false,
+  canCreateEditBookings: false,
+  canPreliminaryApprove: false,
+  canFinalApprove: false,
+  canViewEvents: false,
+  canManageEvents: false,
+  canViewInspections: false,
+  canManageInspections: false,
+  canCheckInPromoter: false
+};
+
+export const mapRowToSystemUser = (row: any): SystemUser => {
+  const permsObj = row?.permissions && typeof row.permissions === 'object' ? row.permissions : {};
+  const role = (row?.role || 'admin_staff') as SystemUser['role'];
+  const mergedPermissions: SystemUser['permissions'] = {
+    ...DEFAULT_USER_PERMISSIONS,
+    ...permsObj,
+    canViewEvents: role === 'company_promoter' ? false : Boolean(permsObj.canViewEvents)
+  };
+  return {
+    id: String(row.id),
+    employeeCode: String(row.employee_code || ''),
+    phone: String(row.phone || ''),
+    password: '',
+    name: String(row.name || ''),
+    role,
+    jobTitle: String(row.job_title || ''),
+    isActive: row.is_active !== false,
+    branchId: row.branch_id ? String(row.branch_id) : undefined,
+    branchName: row.branch_name ? String(row.branch_name) : undefined,
+    branchCode: row.branch_code ? String(row.branch_code) : undefined,
+    companyId: row.company_id ? String(row.company_id) : undefined,
+    companyName: row.company_name ? String(row.company_name) : undefined,
+    promoterName: row.promoter_name ? String(row.promoter_name) : undefined,
+    permissions: mergedPermissions,
+    createdAt: row.created_at ? String(row.created_at).split('T')[0] : new Date().toISOString().split('T')[0],
+    lastLoginAt: row.last_login_at ? String(row.last_login_at) : undefined,
+    notes: row.notes ? String(row.notes) : undefined
+  };
+};
+
+/**
+ * فحص وجود مدير نظام أول في قاعدة البيانات السحابية (Fail-Closed: لا يُفتح الإعداد إلا عند تأكيد عدم وجود مدير)
+ */
+export const checkInitialAdminExistsViaSupabase = async (): Promise<{
+  ok: boolean;
+  adminExists: boolean;
+  error?: string;
+}> => {
+  const client = getSupabaseClient();
+  if (!client) {
+    return { ok: false, adminExists: true, error: 'تعذر تهيئة الاتصال السحابي.' };
+  }
+  try {
+    const { data, error } = await client.rpc('check_initial_admin_exists');
+    if (error) {
+      return {
+        ok: false,
+        adminExists: true,
+        error: formatSupabaseWriteError(error, 'تعذر التحقق من جاهزية المنظومة حالياً.')
+      };
+    }
+    return { ok: true, adminExists: Boolean(data) };
+  } catch (err: any) {
+    return {
+      ok: false,
+      adminExists: true,
+      error: toFriendlyUserError(err, 'تعذر التحقق من جاهزية المنظومة حالياً.')
+    };
+  }
+};
+
+export const fetchMyAppUserProfileFromSupabase = async (): Promise<{
+  user: SystemUser | null;
+  isInactive?: boolean;
+  error?: string;
+}> => {
+  const client = getSupabaseClient();
+  if (!client) return { user: null };
+  try {
+    const { data, error } = await client.rpc('get_my_app_user_profile');
+    if (error) {
+      return { user: null, error: formatSupabaseWriteError(error, 'تعذر تحميل بيانات الحساب.') };
+    }
+    const row = Array.isArray(data) ? data[0] : data;
+    if (!row || !row.id) {
+      return { user: null };
+    }
+    if (row.is_active === false) {
+      return { user: null, isInactive: true };
+    }
+    return { user: mapRowToSystemUser(row) };
+  } catch (err: any) {
+    return { user: null, error: toFriendlyUserError(err, 'تعذر تحميل بيانات الحساب.') };
+  }
+};
+
+export const restoreSupabaseAuthSession = async (): Promise<{
+  authenticated: boolean;
+  user: SystemUser | null;
+  isInactive?: boolean;
+}> => {
+  const client = getSupabaseClient();
+  if (!client) return { authenticated: false, user: null };
+  try {
+    const { data, error } = await client.auth.getSession();
+    const session = !error ? data?.session : null;
+    if (!session?.access_token) {
+      return { authenticated: false, user: null };
+    }
+    client.realtime.setAuth(session.access_token);
+    const profileRes = await fetchMyAppUserProfileFromSupabase();
+    if (!profileRes.user) {
+      await client.auth.signOut();
+      return { authenticated: false, user: null, isInactive: profileRes.isInactive };
+    }
+    return { authenticated: true, user: profileRes.user };
+  } catch {
+    return { authenticated: false, user: null };
+  }
+};
+
+export const bootstrapFirstAdminViaSupabase = async (payload: {
+  name: string;
+  employeeCode: string;
+  phone: string;
+  password: string;
+}): Promise<{ success: boolean; user?: SystemUser; error?: string }> => {
+  const client = getSupabaseClient();
+  if (!client) {
+    return { success: false, error: 'الخدمة غير متاحة حالياً. يرجى المحاولة بعد لحظات.' };
+  }
+  try {
+    const { data, error } = await client.rpc('bootstrap_first_admin', {
+      p_name: payload.name.trim(),
+      p_employee_code: payload.employeeCode.trim(),
+      p_phone: payload.phone.trim(),
+      p_password: payload.password.trim()
+    });
+    if (error) {
+      const msg = String(error.message || '');
+      if (msg.includes('ADMIN_ALREADY_EXISTS')) {
+        return { success: false, error: 'تم إعداد حساب مدير النظام مسبقاً. يرجى تسجيل الدخول بحسابك.' };
+      }
+      return {
+        success: false,
+        error: formatSupabaseWriteError(error, 'تعذر إنشاء حساب مدير النظام الأول حالياً.')
+      };
+    }
+
+    const resObj = Array.isArray(data) ? data[0] : data;
+    const authEmail = resObj?.auth_email;
+    if (!authEmail) {
+      return { success: false, error: 'تعذر إتمام تهيئة الحساب. يرجى المحاولة مرة أخرى.' };
+    }
+
+    const { data: signInData, error: signInErr } = await client.auth.signInWithPassword({
+      email: authEmail,
+      password: payload.password.trim()
+    });
+    if (signInErr || !signInData?.session) {
+      return { success: false, error: 'تم إنشاء الحساب ولكن تعذر فتح الجلسة تلقائياً. يرجى تسجيل الدخول الآن.' };
+    }
+
+    client.realtime.setAuth(signInData.session.access_token);
+    const profileRes = await fetchMyAppUserProfileFromSupabase();
+    if (!profileRes.user) {
+      return { success: false, error: 'تعذر تحميل ملف مدير النظام بعد الإنشاء.' };
+    }
+    return { success: true, user: profileRes.user };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: toFriendlyUserError(err, 'تعذر إنشاء حساب مدير النظام الأول حالياً.')
+    };
+  }
+};
+
+export const loginWithSupabaseAuth = async (
+  identifier: string,
+  password: string
+): Promise<{ success: boolean; user?: SystemUser; error?: string }> => {
+  const client = getSupabaseClient();
+  if (!client) {
+    return { success: false, error: 'الخدمة غير متاحة حالياً. يرجى المحاولة بعد لحظات.' };
+  }
+
+  const cleanId = identifier.trim();
+  const cleanPass = password.trim();
+  if (!cleanId || !cleanPass) {
+    return { success: false, error: 'يرجى إدخال الكود الوظيفي أو رقم الموبايل وكلمة المرور' };
+  }
+
+  try {
+    const { data: resolvedEmail, error: resolveErr } = await client.rpc('resolve_login_email', {
+      p_identifier: cleanId
+    });
+    if (resolveErr) {
+      return { success: false, error: formatSupabaseWriteError(resolveErr, 'تعذر التحقق من بيانات الدخول حالياً.') };
+    }
+    if (!resolvedEmail || typeof resolvedEmail !== 'string') {
+      return { success: false, error: 'بيانات الدخول غير صحيحة' };
+    }
+
+    const { data: authData, error: authErr } = await client.auth.signInWithPassword({
+      email: resolvedEmail,
+      password: cleanPass
+    });
+
+    if (authErr || !authData?.session) {
+      const authMsg = String(authErr?.message || '').toLowerCase();
+      if (authMsg.includes('banned') || authMsg.includes('user is banned')) {
+        return { success: false, error: 'هذا الحساب موقوف حالياً من قبل مدير النظام. يرجى مراجعة الإدارة.' };
+      }
+      return { success: false, error: 'بيانات الدخول غير صحيحة' };
+    }
+
+    client.realtime.setAuth(authData.session.access_token);
+    const profileRes = await fetchMyAppUserProfileFromSupabase();
+    if (profileRes.isInactive) {
+      await client.auth.signOut();
+      return { success: false, error: 'هذا الحساب موقوف حالياً من قبل مدير النظام. يرجى مراجعة الإدارة.' };
+    }
+    if (!profileRes.user) {
+      await client.auth.signOut();
+      return { success: false, error: 'تعذر تحميل صلاحيات الحساب من الخادم.' };
+    }
+
+    return { success: true, user: profileRes.user };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: toFriendlyUserError(err, 'تعذر تسجيل الدخول حالياً. يرجى التأكد من الاتصال والمحاولة مرة أخرى.')
+    };
+  }
+};
+
+export const logoutFromSupabaseAuth = async (): Promise<void> => {
+  const client = getSupabaseClient();
+  if (!client) return;
+  try {
+    await client.auth.signOut();
+    client.realtime.setAuth('');
+  } catch {
+    // ignore signout network errors
+  }
+};
+
+export const fetchAppUsersFromSupabase = async (): Promise<SystemUser[] | null> => {
+  const client = getSupabaseClient();
+  if (!client) return null;
+  try {
+    const { data, error } = await client
+      .from('app_users')
+      .select('*')
+      .order('created_at', { ascending: false });
+    if (error) {
+      console.warn('[TayGroup] fetchAppUsers error:', error);
+      return null;
+    }
+    return (data || []).map(mapRowToSystemUser);
+  } catch {
+    return null;
+  }
+};
+
+export const adminUpsertAppUserViaRpc = async (payload: {
+  id?: string;
+  employeeCode: string;
+  phone: string;
+  password?: string;
+  name: string;
+  role: SystemUser['role'];
+  jobTitle: string;
+  isActive: boolean;
+  branchId?: string;
+  branchName?: string;
+  branchCode?: string;
+  companyName?: string;
+  promoterName?: string;
+  permissions: SystemUser['permissions'];
+  notes?: string;
+}): Promise<{ success: boolean; user?: SystemUser; error?: string }> => {
+  const client = getSupabaseClient();
+  if (!client) return { success: false, error: 'الخدمة غير متاحة حالياً.' };
+
+  try {
+    const validBranchId = payload.branchId && isValidUuid(payload.branchId) ? payload.branchId : null;
+    const validUserId = payload.id && isValidUuid(payload.id) ? payload.id : null;
+
+    const { data, error } = await client.rpc('admin_upsert_app_user', {
+      p_user_id: validUserId,
+      p_employee_code: payload.employeeCode.trim(),
+      p_phone: payload.phone.trim(),
+      p_password: payload.password ? payload.password.trim() : null,
+      p_name: payload.name.trim(),
+      p_role: payload.role,
+      p_job_title: payload.jobTitle.trim(),
+      p_is_active: payload.isActive,
+      p_branch_id: validBranchId,
+      p_branch_name: payload.branchName || null,
+      p_branch_code: payload.branchCode || null,
+      p_company_name: payload.companyName || null,
+      p_promoter_name: payload.promoterName || null,
+      p_permissions: payload.permissions,
+      p_notes: payload.notes || null
+    });
+
+    if (error) {
+      const msg = String(error.message || '');
+      if (msg.includes('CANNOT_LOCK_SELF')) {
+        return { success: false, error: 'لا يمكن إيقاف حسابك الحالي أو سحب صلاحية الإدارة منه أثناء جلستك.' };
+      }
+      if (msg.includes('duplicate') || String((error as any)?.code || '') === '23505') {
+        return { success: false, error: 'الكود الوظيفي مسجل بالفعل لمستخدم آخر.' };
+      }
+      return { success: false, error: formatSupabaseWriteError(error, 'تعذر حفظ بيانات المستخدم في الخادم.') };
+    }
+
+    const row = Array.isArray(data) ? data[0] : data;
+    return { success: true, user: row ? mapRowToSystemUser(row) : undefined };
+  } catch (err: any) {
+    return { success: false, error: toFriendlyUserError(err, 'تعذر حفظ بيانات المستخدم في الخادم.') };
+  }
+};
+
+export const adminToggleAppUserActiveViaRpc = async (
+  userId: string
+): Promise<{ success: boolean; isActive?: boolean; error?: string }> => {
+  const client = getSupabaseClient();
+  if (!client) return { success: false, error: 'الخدمة غير متاحة حالياً.' };
+  try {
+    const { data, error } = await client.rpc('admin_toggle_app_user_active', {
+      p_user_id: userId
+    });
+    if (error) {
+      if (String(error.message || '').includes('CANNOT_LOCK_SELF')) {
+        return { success: false, error: 'لا يمكن إيقاف حساب مدير النظام الحالي أثناء جلستك.' };
+      }
+      return { success: false, error: formatSupabaseWriteError(error, 'تعذر تحديث حالة الحساب حالياً.') };
+    }
+    return { success: true, isActive: Boolean(data) };
+  } catch (err: any) {
+    return { success: false, error: toFriendlyUserError(err, 'تعذر تحديث حالة الحساب حالياً.') };
+  }
+};
+
+export const adminDeleteAppUserViaRpc = async (
+  userId: string
+): Promise<{ success: boolean; error?: string }> => {
+  const client = getSupabaseClient();
+  if (!client) return { success: false, error: 'الخدمة غير متاحة حالياً.' };
+  try {
+    const { error } = await client.rpc('admin_delete_app_user', {
+      p_user_id: userId
+    });
+    if (error) {
+      if (String(error.message || '').includes('CANNOT_DELETE_SELF')) {
+        return { success: false, error: 'لا يمكن حذف حسابك الحالي أثناء تسجيل الدخول.' };
+      }
+      return { success: false, error: formatSupabaseWriteError(error, 'تعذر حذف المستخدم حالياً.') };
+    }
+    return { success: true };
+  } catch (err: any) {
+    return { success: false, error: toFriendlyUserError(err, 'تعذر حذف المستخدم حالياً.') };
+  }
+};
+
+export const adminGenerateBranchAccountsViaRpc = async (
+  initialPassword: string
+): Promise<{ success: boolean; count: number; error?: string }> => {
+  const client = getSupabaseClient();
+  if (!client) return { success: false, count: 0, error: 'الخدمة غير متاحة حالياً.' };
+  try {
+    const { data, error } = await client.rpc('admin_generate_branch_accounts', {
+      p_initial_password: initialPassword.trim()
+    });
+    if (error) {
+      return { success: false, count: 0, error: formatSupabaseWriteError(error, 'تعذر توليد حسابات الفروع حالياً.') };
+    }
+    return { success: true, count: Number(data) || 0 };
+  } catch (err: any) {
+    return { success: false, count: 0, error: toFriendlyUserError(err, 'تعذر توليد حسابات الفروع حالياً.') };
+  }
+};
+
 

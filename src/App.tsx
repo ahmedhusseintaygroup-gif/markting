@@ -47,7 +47,7 @@ const parseExternalRouteMode = (): ExternalRouteMode => {
 };
 
 const MainLayout: React.FC = () => {
-  const { activeTab, setActiveTab, currentUser, eventsActionAlert, clearEventsActionAlert } = useApp();
+  const { activeTab, setActiveTab, currentUser, authChecking, eventsActionAlert, clearEventsActionAlert } = useApp();
 
   // حالة طي القائمة الجانبية (مخزنة في المتصفح)
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(() => {
@@ -72,6 +72,17 @@ const MainLayout: React.FC = () => {
       setIsSidebarCollapsed(prev => !prev);
     }
   };
+
+  if (authChecking) {
+    return (
+      <div dir="rtl" className="min-h-screen bg-[#faf6f3] flex flex-col items-center justify-center p-6 text-slate-800 font-['Cairo',sans-serif]">
+        <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-orange-600 to-amber-500 flex items-center justify-center text-white font-black text-xl shadow-lg mb-4 animate-pulse">
+          طاي
+        </div>
+        <p className="text-sm font-extrabold text-slate-800">جاري التحقق من جلسة الدخول الآمنة...</p>
+      </div>
+    );
+  }
 
   if (!currentUser) {
     return <LoginView />;

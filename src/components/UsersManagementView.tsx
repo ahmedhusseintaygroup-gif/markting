@@ -261,14 +261,22 @@ export const UsersManagementView: React.FC = () => {
       const updatePayload: Partial<SystemUser> = cleanPass
         ? { ...basePayload, password: cleanPass }
         : basePayload;
-      await updateUser(editingUser.id, updatePayload);
-      showToast(`تم تحديث بيانات وصلاحيات "${basePayload.name}" بنجاح ✓`);
+      const res = await updateUser(editingUser.id, updatePayload);
+      if (!res.success) {
+        showToast(res.error || 'تعذر تحديث بيانات المستخدم في السحابة.');
+        return;
+      }
+      showToast(`تم تحديث بيانات وصلاحيات "${basePayload.name}" ومزامنتها سحابياً ✓`);
     } else {
-      await addUser({
+      const res = await addUser({
         ...basePayload,
         password: cleanPass
       });
-      showToast(`تم إضافة المستخدم الجديد "${basePayload.name}" (${basePayload.employeeCode}) بنجاح ✓`);
+      if (!res.success) {
+        showToast(res.error || 'تعذر إنشاء الحساب في قاعدة البيانات.');
+        return;
+      }
+      showToast(`تم إضافة المستخدم الجديد "${basePayload.name}" (${basePayload.employeeCode}) ومزامنته سحابياً ✓`);
     }
 
     setFormPassword('');
@@ -288,11 +296,13 @@ export const UsersManagementView: React.FC = () => {
       showToast('يجب أن تكون كلمة المرور الأولية للفروع 8 أحرف على الأقل');
       return;
     }
-    const count = await generateAllBranchAccounts(cleanPass);
+    const res = await generateAllBranchAccounts(cleanPass);
     setBranchInitialPassword('');
     setIsGenerateBranchesModalOpen(false);
-    if (count > 0) {
-      showToast(`تم توليد ${count} حساب فرع جديد لكافة فروع طاي جروب بنجاح ✓`);
+    if (!res.success) {
+      showToast(res.error || 'تعذر توليد حسابات الفروع حالياً.');
+    } else if (res.count > 0) {
+      showToast(`تم توليد ومزامنة ${res.count} حساب فرع جديد على السحابة بنجاح ✓`);
     } else {
       showToast('جميع الفروع المسجلة لديها حسابات فعالة بالفعل ✓');
     }
@@ -602,12 +612,16 @@ export const UsersManagementView: React.FC = () => {
                     <td className="py-3.5 px-4">
                       <button
                         type="button"
-                        onClick={() => {
+                        onClick={async () => {
                           if (isSelf) {
                             showToast('لا يمكن إيقاف حساب مدير النظام الحالي أثناء جلسته');
                             return;
                           }
-                          toggleUserActive(user.id);
+                          const res = await toggleUserActive(user.id);
+                          if (!res.success) {
+                            showToast(res.error || 'تعذر تغيير حالة الحساب.');
+                            return;
+                          }
                           showToast(
                             user.isActive
                               ? `تم إيقاف حساب "${user.name}" ومنعه من الدخول`
@@ -642,10 +656,14 @@ export const UsersManagementView: React.FC = () => {
                               <div className="flex items-center gap-1 bg-rose-50 border border-rose-200 px-2 py-1 rounded-lg">
                                 <button
                                   type="button"
-                                  onClick={() => {
-                                    deleteUser(user.id);
+                                  onClick={async () => {
+                                    const res = await deleteUser(user.id);
                                     setConfirmDeleteUserId(null);
-                                    showToast(`تم حذف حساب "${user.name}"`);
+                                    showToast(
+                                      res.success
+                                        ? `تم حذف حساب "${user.name}" نهائياً`
+                                        : (res.error || 'تعذر حذف الحساب.')
+                                    );
                                   }}
                                   className="text-[10px] font-bold bg-rose-600 text-white px-2 py-0.5 rounded"
                                 >

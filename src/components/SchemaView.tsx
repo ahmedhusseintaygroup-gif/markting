@@ -185,12 +185,32 @@ export const SchemaView: React.FC = () => {
         { name: 'company_name', type: 'VARCHAR(128)', key: '', desc: 'اسم الشركة إن وجد' },
         { name: 'notes', type: 'TEXT', key: '', desc: 'تفاصيل الإنجاز' }
       ]
+    },
+    {
+      id: 'app_users',
+      nameAr: 'ملفات وصلاحيات المستخدمين (Auth RBAC)',
+      nameEn: 'app_users',
+      description: 'حسابات الإدارة والفروع والبروموترز المرتبطة مباشرة بـ Supabase Auth بدون أي كلمات مرور',
+      columns: [
+        { name: 'id', type: 'UUID', key: 'PK', desc: 'المعرف الداخلي للمستخدم' },
+        { name: 'auth_user_id', type: 'UUID', key: 'FK -> auth.users.id', desc: 'ربط مباشر بحساب المصادقة في Supabase Auth' },
+        { name: 'employee_code', type: 'VARCHAR(64)', key: 'UNIQUE', desc: 'الكود الوظيفي للموظف أو الفرع أو البروموتر' },
+        { name: 'phone', type: 'VARCHAR(32)', key: 'NOT NULL', desc: 'رقم الموبايل (يدعم تسجيل الدخول)' },
+        { name: 'name', type: 'VARCHAR(128)', key: 'NOT NULL', desc: 'الاسم الكامل' },
+        { name: 'role', type: 'VARCHAR(32)', key: 'NOT NULL', desc: 'الدور الوظيفي (system_admin, marketing_manager, branch_user...)' },
+        { name: 'is_active', type: 'BOOLEAN', key: 'DEFAULT TRUE', desc: 'حالة تفعيل الحساب' },
+        { name: 'branch_id', type: 'UUID', key: 'FK -> branches.id', desc: 'الفرع المرتبط لحسابات الفروع' },
+        { name: 'permissions', type: 'JSONB', key: 'NOT NULL', desc: 'صلاحيات العرض والتعديل والاعتماد' },
+        { name: 'auth_email', type: 'VARCHAR(255)', key: 'UNIQUE', desc: 'البريد الداخلي المولد لمصادقة Supabase Auth' }
+      ]
     }
   ];
 
   const fullSqlDdl = `-- ========================================================
 -- TAY GROUP (مجموعة طاي جروب - 75 فرعاً)
 -- MARKETING, EVENTS & PHARMACY INSPECTION RELATIONAL SCHEMA
+-- ملاحظة: السكربت الكامل والمنضبط (الجداول + RLS + Auth + الـ 5 دوال RPC)
+-- متاح داخل المشروع في الملف: /supabase/schema_rls_and_rpcs.sql
 -- ========================================================
 
 -- 1. جدول الفروع الـ 75 (Branches)
@@ -339,11 +359,28 @@ CREATE TABLE field_tasks_reports (
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
+-- 10. جدول ملفات وصلاحيات المستخدمين المرتبط بـ Supabase Auth
+CREATE TABLE IF NOT EXISTS public.app_users (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    auth_user_id UUID UNIQUE REFERENCES auth.users(id) ON DELETE CASCADE,
+    employee_code VARCHAR(64) NOT NULL,
+    phone VARCHAR(32) NOT NULL DEFAULT '',
+    name VARCHAR(128) NOT NULL,
+    role VARCHAR(32) NOT NULL,
+    job_title VARCHAR(128) NOT NULL DEFAULT '',
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    branch_id UUID REFERENCES public.branches(id) ON DELETE SET NULL,
+    permissions JSONB NOT NULL DEFAULT '{}'::jsonb,
+    auth_email VARCHAR(255) NOT NULL UNIQUE,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
 -- فهارس تحسين الأداء والاستعلام السريع (Indexes)
-CREATE INDEX idx_branches_governorate ON branches(governorate);
-CREATE INDEX idx_bookings_branch_date ON space_bookings(branch_id, start_date, end_date);
-CREATE INDEX idx_events_branch ON marketing_events(branch_id, start_date);
-CREATE INDEX idx_inspections_branch ON pharmacy_inspections(branch_id);
+CREATE INDEX IF NOT EXISTS idx_branches_governorate ON public.branches(governorate);
+CREATE INDEX IF NOT EXISTS idx_bookings_branch_date ON public.space_bookings(branch_id, start_date, end_date);
+CREATE INDEX IF NOT EXISTS idx_events_branch ON public.marketing_events(branch_id, start_date);
+CREATE INDEX IF NOT EXISTS idx_inspections_branch ON public.pharmacy_inspections(branch_id);
+-- لتفعيل سياسات RLS الكاملة ودوال Auth والـ 5 دوال RPC العامة: نفذ /supabase/schema_rls_and_rpcs.sql
 `;
 
   const handleCopySql = () => {
@@ -363,7 +400,7 @@ CREATE INDEX idx_inspections_branch ON pharmacy_inspections(branch_id);
           <h1 className="text-xl font-bold text-slate-900 tracking-tight flex items-center gap-2">
             <span>مخطط وهيكلية قاعدة البيانات الشاملة (Database Architecture)</span>
             <span className="text-xs bg-slate-100 text-slate-700 px-2.5 py-0.5 rounded font-mono font-bold">
-              9 جداول مترابطة
+              10 جداول + RLS و RPC
             </span>
           </h1>
           <p className="text-xs text-slate-600 mt-0.5">

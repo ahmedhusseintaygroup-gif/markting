@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { useApp, getDefaultPermissionsForRole } from '../context/AppContext';
+import { useApp } from '../context/AppContext';
 import {
   ShieldCheck,
   Lock,
@@ -10,11 +10,18 @@ import {
   Eye,
   EyeOff,
   UserPlus,
-  CheckCircle2
+  CheckCircle2,
+  RefreshCw
 } from 'lucide-react';
 
 export const LoginView: React.FC = () => {
-  const { login, users, addUser } = useApp();
+  const {
+    login,
+    bootstrapStatus,
+    bootstrapError,
+    refreshBootstrapStatus,
+    bootstrapFirstAdmin
+  } = useApp();
 
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
@@ -22,8 +29,8 @@ export const LoginView: React.FC = () => {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  // إعداد أول حساب مدير نظام فقط عند خلو قاعدة المستخدمين تماماً (بدون كلمات مرور افتراضية)
-  const needsInitialSetup = users.length === 0;
+  // يُفتح إعداد مدير النظام الأول حصرياً إذا أكدت قاعدة البيانات السحابية خلو جدول المستخدمين من أي مدير
+  const needsInitialSetup = bootstrapStatus === 'needs_initial_admin';
   const [setupName, setSetupName] = useState('');
   const [setupCode, setSetupCode] = useState('ADM-001');
   const [setupPhone, setSetupPhone] = useState('');
@@ -47,7 +54,7 @@ export const LoginView: React.FC = () => {
 
   const handleInitialAdminSetup = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isSubmitting) return;
+    if (isSubmitting || !needsInitialSetup) return;
     setErrorMsg(null);
 
     const cleanName = setupName.trim();
@@ -70,17 +77,15 @@ export const LoginView: React.FC = () => {
 
     setIsSubmitting(true);
     try {
-      await addUser({
+      const res = await bootstrapFirstAdmin({
         name: cleanName,
         employeeCode: cleanCode,
         phone: cleanPhone,
-        password: cleanPass,
-        role: 'system_admin',
-        jobTitle: 'مدير النظام وتقنية المعلومات',
-        isActive: true,
-        permissions: getDefaultPermissionsForRole('system_admin')
+        password: cleanPass
       });
-      await login(cleanCode, cleanPass);
+      if (!res.success) {
+        setErrorMsg(res.error || 'تعذر إنشاء حساب مدير النظام الأول.');
+      }
     } finally {
       setIsSubmitting(false);
     }
@@ -107,7 +112,14 @@ export const LoginView: React.FC = () => {
               </div>
             </div>
 
-            {needsInitialSetup ? (
+            {bootstrapStatus === 'checking' ? (
+              <div className="mt-8 py-8 flex flex-col items-center justify-center text-center space-y-3">
+                <RefreshCw className="w-6 h-6 text-orange-600 animate-spin" />
+                <p className="text-xs font-bold text-slate-600">
+                  جاري التحقق من حالة المنظومة وحسابات الإدارة على الخادم...
+                </p>
+              </div>
+            ) : needsInitialSetup ? (
               <>
                 <div className="mt-6">
                   <h2 className="text-base font-extrabold text-slate-900 flex items-center gap-2">
@@ -115,7 +127,7 @@ export const LoginView: React.FC = () => {
                     <span>إعداد حساب مدير النظام الأول</span>
                   </h2>
                   <p className="text-xs text-slate-500 mt-1">
-                    لا توجد حسابات مسجلة محلياً بعد. أنشئ حساب مدير النظام بكلمة مرور قوية للبدء.
+                    لا توجد حسابات إدارة مسجلة في قاعدة البيانات بعد. أنشئ حساب مدير النظام بكلمة مرور قوية للبدء.
                   </p>
                 </div>
 
@@ -207,6 +219,27 @@ export const LoginView: React.FC = () => {
                     أدخل الكود الوظيفي أو رقم الموبايل وكلمة المرور المعتمدة من الإدارة
                   </p>
                 </div>
+
+                {bootstrapStatus === 'error' && (
+                  <div className="mt-4 bg-amber-50 border border-amber-200 text-amber-950 rounded-2xl p-3.5 flex items-start justify-between gap-2.5 text-xs font-bold">
+                    <div className="flex items-start gap-2">
+                      <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                      <span>
+                        {bootstrapError || 'تعذر التحقق من الخادم السحابي حالياً، تأكد من الاتصال بالإنترنت وتنفيذ ملف schema_rls_and_rpcs.sql.'}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void refreshBootstrapStatus();
+                      }}
+                      className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-900 transition-colors cursor-pointer"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>إعادة الفحص</span>
+                    </button>
+                  </div>
+                )}
 
                 {errorMsg && (
                   <div className="mt-4 bg-rose-50 border border-rose-200 text-rose-900 rounded-2xl p-3.5 flex items-start gap-2.5 text-xs font-bold">

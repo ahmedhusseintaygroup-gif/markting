@@ -50,7 +50,6 @@ import {
   upsertEventDetailedToSupabase,
   deleteEventDetailedFromSupabase,
   fetchEventsFromSupabase,
-  checkCloudProxyReady,
   subscribeToEventsRealtime,
   upsertInspectionToSupabase,
   deleteInspectionDetailedFromSupabase,
@@ -60,13 +59,19 @@ import {
   clearTransactionalDataFromSupabase,
   extractBranchCodeFromId,
   generateEntityUuid,
-  toDeterministicUuid
+  toDeterministicUuid,
+  getAuthenticatedSessionReady,
+  checkInitialAdminExistsViaSupabase,
+  bootstrapFirstAdminViaSupabase,
+  loginWithSupabaseAuth,
+  restoreSupabaseAuthSession,
+  logoutFromSupabaseAuth,
+  fetchAppUsersFromSupabase,
+  adminUpsertAppUserViaRpc,
+  adminToggleAppUserActiveViaRpc,
+  adminDeleteAppUserViaRpc,
+  adminGenerateBranchAccountsViaRpc
 } from '../lib/supabase';
-import {
-  hashPasswordAsync,
-  verifyPasswordAsync,
-  isPasswordHashed
-} from '../lib/authUtils';
 
 export type AppTab = 
   | 'overview'
@@ -202,17 +207,27 @@ interface AppContextType {
   fieldReports: FieldTaskReport[];
   branchSlots: BranchSpaceSlot[];
   spaceCategories: AdSpaceCategoryItem[];
-  // منظومة المستخدمين والصلاحيات والبروموتر
+  // منظومة المستخدمين والصلاحيات والبروموتر عبر Supabase Auth
   users: SystemUser[];
   currentUser: SystemUser | null;
+  authChecking: boolean;
+  bootstrapStatus: 'checking' | 'needs_initial_admin' | 'ready' | 'error';
+  bootstrapError: string | null;
+  refreshBootstrapStatus: () => Promise<void>;
+  bootstrapFirstAdmin: (payload: {
+    name: string;
+    employeeCode: string;
+    phone: string;
+    password: string;
+  }) => Promise<{ success: boolean; error?: string }>;
   promoterAttendanceLogs: PromoterAttendanceEntry[];
   login: (identifier: string, password: string) => Promise<{ success: boolean; error?: string; user?: SystemUser }>;
-  logout: () => void;
-  addUser: (userData: Omit<SystemUser, 'id' | 'createdAt'>) => Promise<SystemUser>;
-  updateUser: (id: string, updated: Partial<SystemUser>) => Promise<void>;
-  toggleUserActive: (id: string) => void;
-  deleteUser: (id: string) => void;
-  generateAllBranchAccounts: (initialPassword: string) => Promise<number>;
+  logout: () => Promise<void>;
+  addUser: (userData: Omit<SystemUser, 'id' | 'createdAt'>) => Promise<{ success: boolean; user?: SystemUser; error?: string }>;
+  updateUser: (id: string, updated: Partial<SystemUser>) => Promise<{ success: boolean; error?: string }>;
+  toggleUserActive: (id: string) => Promise<{ success: boolean; error?: string }>;
+  deleteUser: (id: string) => Promise<{ success: boolean; error?: string }>;
+  generateAllBranchAccounts: (initialPassword: string) => Promise<{ success: boolean; count: number; error?: string }>;
   preliminaryApproveBooking: (id: string) => void;
   finalApproveBooking: (id: string) => void;
   preliminaryApproveEvent: (id: string) => void;
@@ -456,43 +471,23 @@ const safeSetLocalStorage = (key: string, value: any): void => {
 };
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  if (typeof window !== 'undefined' && localStorage.getItem(DEMO_CLEARED_VERSION) !== 'true') {
-    localStorage.removeItem('tay_group_v2_bookings');
-    localStorage.removeItem('tay_group_v2_events');
-    localStorage.removeItem('tay_group_v2_permanent_promoters');
-    localStorage.removeItem('tay_group_v2_inspections');
-    localStorage.removeItem('tay_group_v2_reports');
-    localStorage.removeItem('tay_group_v2_branch_slots');
-    localStorage.removeItem('tay_group_v2_companies');
-    localStorage.removeItem('tay_group_v2_promoter_attendance');
-    localStorage.removeItem('tay_recent_event_requests_v1');
+  if (typeof window !== 'undefined') {
+    // إزالة أي مفاتيح حسابات أو جلسات محلية قديمة لضمان اعتماد جلسة Supabase Auth الموحدة فقط
+    localStorage.removeItem('tay_group_v2_users');
+    localStorage.removeItem('tay_group_v2_current_user');
 
-    // حذف الحسابات التجريبية المؤقتة من التخزين المحلي مع الإبقاء على مدير النظام وأي حسابات مضافة يدوياً
-    try {
-      const savedUsersRaw = localStorage.getItem('tay_group_v2_users');
-      if (savedUsersRaw) {
-        const parsedUsers = JSON.parse(savedUsersRaw);
-        if (Array.isArray(parsedUsers)) {
-          const cleanedUsers = parsedUsers.filter((u: SystemUser) => u && !DEMO_SEED_USER_IDS.has(u.id));
-          if (cleanedUsers.length > 0) {
-            safeSetLocalStorage('tay_group_v2_users', cleanedUsers);
-          } else {
-            localStorage.removeItem('tay_group_v2_users');
-          }
-        }
-      }
-      const savedSessionRaw = localStorage.getItem('tay_group_v2_current_user');
-      if (savedSessionRaw) {
-        const parsedSession = JSON.parse(savedSessionRaw);
-        if (parsedSession && DEMO_SEED_USER_IDS.has(parsedSession.id)) {
-          localStorage.removeItem('tay_group_v2_current_user');
-        }
-      }
-    } catch {
-      // تجاهل أي خطأ في قراءة التخزين المحلي
+    if (localStorage.getItem(DEMO_CLEARED_VERSION) !== 'true') {
+      localStorage.removeItem('tay_group_v2_bookings');
+      localStorage.removeItem('tay_group_v2_events');
+      localStorage.removeItem('tay_group_v2_permanent_promoters');
+      localStorage.removeItem('tay_group_v2_inspections');
+      localStorage.removeItem('tay_group_v2_reports');
+      localStorage.removeItem('tay_group_v2_branch_slots');
+      localStorage.removeItem('tay_group_v2_companies');
+      localStorage.removeItem('tay_group_v2_promoter_attendance');
+      localStorage.removeItem('tay_recent_event_requests_v1');
+      safeSetLocalStorage(DEMO_CLEARED_VERSION, 'true');
     }
-
-    safeSetLocalStorage(DEMO_CLEARED_VERSION, 'true');
   }
 
   const [branches, setBranches] = useState<Branch[]>(() => {
@@ -593,33 +588,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return defaultSpaceCategories;
   });
 
-  const buildDefaultSeedUsers = (_branchList: Branch[]): SystemUser[] => [];
-
-  const [users, setUsers] = useState<SystemUser[]>(() => {
-    const saved = localStorage.getItem('tay_group_v2_users');
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-      } catch {
-        // fallback
-      }
-    }
-    return buildDefaultSeedUsers(branches);
-  });
-
-  const [currentUser, setCurrentUser] = useState<SystemUser | null>(() => {
-    const savedSession = localStorage.getItem('tay_group_v2_current_user');
-    if (savedSession) {
-      try {
-        const parsed: SystemUser = JSON.parse(savedSession);
-        if (parsed && parsed.id && parsed.isActive) return { ...parsed, password: '' };
-      } catch {
-        // ignore
-      }
-    }
-    return null;
-  });
+  const [users, setUsers] = useState<SystemUser[]>([]);
+  const [currentUser, setCurrentUser] = useState<SystemUser | null>(null);
+  const [authChecking, setAuthChecking] = useState<boolean>(true);
+  const [bootstrapStatus, setBootstrapStatus] = useState<'checking' | 'needs_initial_admin' | 'ready' | 'error'>('checking');
+  const [bootstrapError, setBootstrapError] = useState<string | null>(null);
 
   const [promoterAttendanceLogs, setPromoterAttendanceLogs] = useState<PromoterAttendanceEntry[]>(() => {
     const saved = localStorage.getItem('tay_group_v2_promoter_attendance');
@@ -824,21 +797,56 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, [branches]);
 
+  const applyPostLoginRoute = useCallback((sessionUser: SystemUser, preserveCurrentTab = false) => {
+    if (sessionUser.role === 'branch_user') {
+      if (sessionUser.branchId) {
+        setSelectedBranchId(sessionUser.branchId);
+      }
+      if (!preserveCurrentTab) {
+        setActiveTab('events');
+      }
+    } else if (sessionUser.role === 'company_promoter') {
+      if (sessionUser.branchId) {
+        setSelectedBranchId(sessionUser.branchId);
+      }
+      setActiveTab('promoter_portal');
+    } else if (!preserveCurrentTab) {
+      setActiveTab('overview');
+    }
+  }, []);
+
+  const refreshBootstrapStatus = useCallback(async () => {
+    setBootstrapStatus('checking');
+    setBootstrapError(null);
+    const res = await checkInitialAdminExistsViaSupabase();
+    if (!res.ok) {
+      setBootstrapStatus('error');
+      setBootstrapError(res.error || 'تعذر التحقق من جاهزية المنظومة حالياً.');
+      return;
+    }
+    setBootstrapStatus(res.adminExists ? 'ready' : 'needs_initial_admin');
+  }, []);
+
   /**
-   * تحميل كافة الجداول الـ 9 والصور والمساحات من Supabase عند بدء التشغيل أو عند الضغط على "تحديث من السحابة"
+   * تحميل كافة الجداول والصور والمساحات من Supabase عند وجود جلسة موثقة (Supabase Auth)
    */
-  const loadFromSupabase = async () => {
+  const loadFromSupabase = useCallback(async (userOverride?: SystemUser | null) => {
     const config = getSupabaseConfig();
     if (!config.isConfigured) {
       setSupabaseStatus('unconfigured');
-      setSupabaseMessage('مفتاح Supabase Anon Key غير مدخل. التطبيق يعمل في الوضع المحلي التلقائي الاحتياطي.');
+      setSupabaseMessage('إعدادات الاتصال السحابي غير مكتملة.');
+      return;
+    }
+
+    const sessionReady = await getAuthenticatedSessionReady();
+    if (!sessionReady) {
+      setSupabaseStatus('idle');
+      setSupabaseMessage('بانتظار تسجيل الدخول لتحميل بيانات المنظومة.');
       return;
     }
 
     setSupabaseStatus('checking');
-    setSupabaseMessage('جاري التحقق من الاتصال وجلب البيانات والصور من Supabase (rpispqlijsfroruxidsd)...');
-
-    const proxyReady = await checkCloudProxyReady(true);
+    setSupabaseMessage('جاري جلب البيانات والصور الموثقة من Supabase...');
 
     const testRes = await testSupabaseConnection();
     if (!testRes.ok) {
@@ -848,16 +856,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     const cloudBranches = await fetchBranchesFromSupabase();
-    let activeBranches = (cloudBranches && cloudBranches.length > 0) ? cloudBranches : branches;
+    let activeBranches = (cloudBranches && cloudBranches.length > 0) ? cloudBranches : branchesRef.current;
 
-    // جلب كافة الجداول الأخرى والصور المرفوعة والكلاسات المخصصة من السحابة
     const allCloud = await fetchAllEntitiesFromSupabase(activeBranches);
 
     if (cloudBranches && cloudBranches.length > 0) {
       const classOverrides = allCloud?.branchClassOverrides || {};
       const emailOverrides = allCloud?.branchEmailOverrides || {};
       activeBranches = cloudBranches.map(b => {
-        let updated = { ...b };
+        const updated = { ...b };
         const overrideClass = classOverrides[b.code];
         if (overrideClass && overrideClass !== b.classTier && !['Class A', 'Class B', 'Class C'].includes(overrideClass)) {
           updated.classTier = overrideClass;
@@ -870,12 +877,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
         return updated;
       });
+      branchesRef.current = activeBranches;
       setBranches(activeBranches);
       safeSetLocalStorage('tay_group_v2_branches', activeBranches);
     }
 
     const classesSet = new Set<string>(['Class A+', 'Class A', 'Class B', 'Class C']);
-    availableClasses.forEach(c => { if (c && c.trim()) classesSet.add(c.trim()); });
+    availableClassesRef.current.forEach(c => { if (c && c.trim()) classesSet.add(c.trim()); });
     if (allCloud?.availableClasses) {
       allCloud.availableClasses.forEach(c => { if (c && c.trim()) classesSet.add(c.trim()); });
     }
@@ -885,9 +893,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (allCloud) {
       const errs = allCloud.tableErrors || {};
 
-      // عند الاتصال الكامل بالخادم الوسيط (proxyReady)، تكون السحابة هي المصدر المعتمد للحقيقة
-      // فلا نعيد دمج السجلات المحذوفة من localStorage عبر mergeById.
-      if (!errs.companies && (proxyReady || allCloud.companies.length > 0)) {
+      if (!errs.companies) {
         const next = allCloud.companies.filter(
           c => !isIdProtectedDeleted(c.id, pendingDeletedCompanyIdsRef.current, recentlyDeletedCompaniesRef.current)
         );
@@ -896,7 +902,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         safeSetLocalStorage('tay_group_v2_companies', next);
       }
 
-      if (!errs.branchSlots && (proxyReady || allCloud.branchSlots.length > 0)) {
+      if (!errs.branchSlots) {
         const next = allCloud.branchSlots.filter(
           s => !isIdProtectedDeleted(s.id, pendingDeletedSlotIdsRef.current, recentlyDeletedSlotsRef.current)
         );
@@ -905,7 +911,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         safeSetLocalStorage('tay_group_v2_branch_slots', next);
       }
 
-      if (!errs.bookings && (proxyReady || allCloud.bookings.length > 0)) {
+      if (!errs.bookings) {
         const next = allCloud.bookings.filter(
           b => !isIdProtectedDeleted(b.id, pendingDeletedBookingIdsRef.current, recentlyDeletedBookingsRef.current)
         );
@@ -914,8 +920,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         safeSetLocalStorage('tay_group_v2_bookings', next);
       }
 
-      // إذا لم يكن الخادم الوسيط مهيأً بعد، لا نمسح البيانات المحلية/المحفوظة برد فارغ (RLS)
-      if (!errs.events && (proxyReady || allCloud.events.length > 0)) {
+      if (!errs.events) {
         setEvents(prev => {
           const next = mergeCloudEventsSafely(allCloud.events, prev);
           eventsRef.current = next;
@@ -934,7 +939,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         safeSetLocalStorage('tay_group_v2_permanent_promoters', next);
       }
 
-      if (!errs.inspections && (proxyReady || allCloud.inspections.length > 0)) {
+      if (!errs.inspections) {
         const next = allCloud.inspections.filter(
           insp => !isIdProtectedDeleted(insp.id, pendingDeletedInspectionIdsRef.current, recentlyDeletedInspectionsRef.current)
         );
@@ -943,7 +948,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         safeSetLocalStorage('tay_group_v2_inspections', next);
       }
 
-      if (!errs.fieldReports && (proxyReady || allCloud.fieldReports.length > 0)) {
+      if (!errs.fieldReports) {
         setFieldReports(allCloud.fieldReports);
         safeSetLocalStorage('tay_group_v2_reports', allCloud.fieldReports);
       }
@@ -963,19 +968,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     }
 
-    reconcileEntitiesWithBranches(activeBranches);
-    if (proxyReady) {
-      setSupabaseStatus('connected');
-      setSupabaseMessage(
-        `متصل سحابياً بـ Supabase بنجاح (${activeBranches.length} فرع نشط + حفظ ومزامنة البيانات والصور المباشرة مفعلة)`
-      );
-    } else {
-      setSupabaseStatus('unconfigured');
-      setSupabaseMessage(
-        `تم تحميل (${activeBranches.length}) فرع بنجاح (الوضع المقيد بالصلاحيات المحدودة نشط).`
-      );
+    // جلب قائمة المستخدمين من جدول app_users فقط للحسابات المخولة بإدارة المستخدمين
+    const activeAuthUser = userOverride ?? currentUser;
+    if (activeAuthUser && (activeAuthUser.role === 'system_admin' || activeAuthUser.permissions.canManageUsers)) {
+      const cloudUsers = await fetchAppUsersFromSupabase();
+      if (cloudUsers) {
+        usersRef.current = cloudUsers;
+        setUsers(cloudUsers);
+      }
+    } else if (activeAuthUser) {
+      usersRef.current = [activeAuthUser];
+      setUsers([activeAuthUser]);
     }
-  };
+
+    reconcileEntitiesWithBranches(activeBranches);
+    setSupabaseStatus('connected');
+    setSupabaseMessage(
+      `متصل سحابياً بـ Supabase بنجاح (${activeBranches.length} فرع نشط + الجلسة المحمية مفعلة)`
+    );
+  }, [currentUser]);
 
   /**
    * جلب لحظي خفيف لجدول الفعاليات والبروموترات والشركات فقط مع الحفاظ على التعديلات الجارية
@@ -987,51 +998,46 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return false;
     }
 
-    const proxyReady = await checkCloudProxyReady();
+    const sessionReady = await getAuthenticatedSessionReady();
+    if (!sessionReady) {
+      setEventsRealtimeStatus('offline');
+      return false;
+    }
+
     const reqSeq = ++eventsSyncSeqRef.current;
     const res = await fetchEventsFromSupabase(branchesRef.current);
-    // تجاهل أي استجابة قديمة وصلت بعد طلب تحديث أحدث لتفادي ارتداد التعديلات
     if (!res || reqSeq !== eventsSyncSeqRef.current) {
       return false;
     }
 
-    // لا نستبدل الشركات/الإيفينتات المحلية بمصفوفة فارغة إذا كان الخادم الوسيط غير مهيأ (بسبب سياسات RLS)
-    if (!proxyReady && res.events.length === 0 && res.companies.length === 0) {
-      return false;
-    }
-
-    if (proxyReady || res.companies.length > 0) {
-      setCompanies(prev => {
-        const cloudMap = new Map<string, PartnerCompany>();
-        res.companies.forEach(c => {
-          if (!isIdProtectedDeleted(c.id, pendingDeletedCompanyIdsRef.current, recentlyDeletedCompaniesRef.current)) {
-            cloudMap.set(c.id, c);
-          }
-        });
-        prev.forEach(c => {
-          if (
-            !cloudMap.has(c.id) &&
-            pendingEventMutationIdsRef.current.size > 0 &&
-            !isIdProtectedDeleted(c.id, pendingDeletedCompanyIdsRef.current, recentlyDeletedCompaniesRef.current)
-          ) {
-            cloudMap.set(c.id, c);
-          }
-        });
-        const next = Array.from(cloudMap.values());
-        companiesRef.current = next;
-        safeSetLocalStorage('tay_group_v2_companies', next);
-        return next;
+    setCompanies(prev => {
+      const cloudMap = new Map<string, PartnerCompany>();
+      res.companies.forEach(c => {
+        if (!isIdProtectedDeleted(c.id, pendingDeletedCompanyIdsRef.current, recentlyDeletedCompaniesRef.current)) {
+          cloudMap.set(c.id, c);
+        }
       });
-    }
-
-    if (proxyReady || res.events.length > 0) {
-      setEvents(prev => {
-        const next = mergeCloudEventsSafely(res.events, prev);
-        eventsRef.current = next;
-        safeSetLocalStorage('tay_group_v2_events', next);
-        return next;
+      prev.forEach(c => {
+        if (
+          !cloudMap.has(c.id) &&
+          pendingEventMutationIdsRef.current.size > 0 &&
+          !isIdProtectedDeleted(c.id, pendingDeletedCompanyIdsRef.current, recentlyDeletedCompaniesRef.current)
+        ) {
+          cloudMap.set(c.id, c);
+        }
       });
-    }
+      const next = Array.from(cloudMap.values());
+      companiesRef.current = next;
+      safeSetLocalStorage('tay_group_v2_companies', next);
+      return next;
+    });
+
+    setEvents(prev => {
+      const next = mergeCloudEventsSafely(res.events, prev);
+      eventsRef.current = next;
+      safeSetLocalStorage('tay_group_v2_events', next);
+      return next;
+    });
 
     setLastEventsSyncAt(
       new Date().toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
@@ -1039,12 +1045,47 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return true;
   }, []);
 
+  // استعادة جلسة Supabase Auth عند فتح التطبيق + التحقق السحابي من وجود مدير النظام
   useEffect(() => {
-    loadFromSupabase();
+    let mounted = true;
+    const initAuth = async () => {
+      setAuthChecking(true);
+      try {
+        const restored = await restoreSupabaseAuthSession();
+        if (!mounted) return;
+
+        if (restored.authenticated && restored.user) {
+          setCurrentUser(restored.user);
+          setBootstrapStatus('ready');
+          setBootstrapError(null);
+          applyPostLoginRoute(restored.user, true);
+          await loadFromSupabase(restored.user);
+        } else {
+          setCurrentUser(null);
+          usersRef.current = [];
+          setUsers([]);
+          await refreshBootstrapStatus();
+        }
+      } finally {
+        if (mounted) {
+          setAuthChecking(false);
+        }
+      }
+    };
+    initAuth();
+    return () => {
+      mounted = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // الاستماع اللحظي عبر WebSocket (Supabase Realtime) لتغيرات الفعاليات والبروموترات والشركات
+  // الاستماع اللحظي عبر WebSocket (Supabase Realtime) فقط بعد تسجيل الدخول المعتمد
   useEffect(() => {
+    if (!currentUser) {
+      setEventsRealtimeStatus('offline');
+      return;
+    }
+
     const config = getSupabaseConfig();
     if (!config.isConfigured) {
       setEventsRealtimeStatus('offline');
@@ -1096,7 +1137,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       document.removeEventListener('visibilitychange', handleOnlineOrVisible);
       unsubscribe();
     };
-  }, [refreshEventsFromCloud]);
+  }, [currentUser?.id, refreshEventsFromCloud]);
 
   const reloadBranchesFromCloud = async () => {
     await loadFromSupabase();
@@ -1228,220 +1269,221 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     safeSetLocalStorage('tay_group_v2_space_categories', spaceCategories);
   }, [spaceCategories]);
 
+  // مزامنة الجلسة الحالية عند تحديث قائمة المستخدمين من السحابة
   useEffect(() => {
-    // ترقية أي كلمة مرور محلية قديمة غير مشفرة إلى تجزئة SHA-256 تلقائياً
-    const hasPlaintext = users.some(u => u.password && !isPasswordHashed(u.password));
-    if (hasPlaintext) {
-      Promise.all(
-        users.map(async u =>
-          u.password && !isPasswordHashed(u.password)
-            ? { ...u, password: await hashPasswordAsync(u.password) }
-            : u
-        )
-      ).then(hashedUsers => {
-        usersRef.current = hashedUsers;
-        setUsers(hashedUsers);
-        safeSetLocalStorage('tay_group_v2_users', hashedUsers);
-      });
-      return;
-    }
-
-    safeSetLocalStorage('tay_group_v2_users', users);
-    if (currentUser) {
-      const updatedCurrent = users.find(u => u.id === currentUser.id);
-      if (updatedCurrent) {
-        if (!updatedCurrent.isActive) {
-          setCurrentUser(null);
-          localStorage.removeItem('tay_group_v2_current_user');
-        } else {
-          const normalizedUser: SystemUser =
-            updatedCurrent.role === 'company_promoter'
-              ? {
-                  ...updatedCurrent,
-                  password: '',
-                  permissions: {
-                    ...updatedCurrent.permissions,
-                    canViewEvents: false
-                  }
+    if (!currentUser) return;
+    const updatedCurrent = users.find(u => u.id === currentUser.id);
+    if (updatedCurrent) {
+      if (!updatedCurrent.isActive) {
+        logoutFromSupabaseAuth();
+        setCurrentUser(null);
+      } else {
+        const normalizedUser: SystemUser =
+          updatedCurrent.role === 'company_promoter'
+            ? {
+                ...updatedCurrent,
+                password: '',
+                permissions: {
+                  ...updatedCurrent.permissions,
+                  canViewEvents: false
                 }
-              : { ...updatedCurrent, password: '' };
-          setCurrentUser(normalizedUser);
-          safeSetLocalStorage('tay_group_v2_current_user', normalizedUser);
-          if (normalizedUser.role === 'company_promoter') {
-            setActiveTab('promoter_portal');
-          }
+              }
+            : { ...updatedCurrent, password: '' };
+        setCurrentUser(normalizedUser);
+        if (normalizedUser.role === 'company_promoter') {
+          setActiveTab('promoter_portal');
         }
       }
     }
-  }, [users]);
+  }, [users, currentUser?.id]);
 
   useEffect(() => {
     safeSetLocalStorage('tay_group_v2_promoter_attendance', promoterAttendanceLogs);
   }, [promoterAttendanceLogs]);
 
-  // دوال تسجيل الدخول وإدارة المستخدمين والصلاحيات (بدون مزامنة كلمات المرور إلى __APP_STATE_META__)
+  // دوال تسجيل الدخول وإدارة المستخدمين عبر Supabase Auth + جدول app_users السحابي
+  const bootstrapFirstAdmin = async (payload: {
+    name: string;
+    employeeCode: string;
+    phone: string;
+    password: string;
+  }): Promise<{ success: boolean; error?: string }> => {
+    const res = await bootstrapFirstAdminViaSupabase(payload);
+    if (!res.success || !res.user) {
+      await refreshBootstrapStatus();
+      return { success: false, error: res.error || 'تعذر إنشاء حساب مدير النظام الأول.' };
+    }
+    usersRef.current = [res.user];
+    setUsers([res.user]);
+    setCurrentUser(res.user);
+    setBootstrapStatus('ready');
+    setBootstrapError(null);
+    setActiveTab('overview');
+    await loadFromSupabase(res.user);
+    return { success: true };
+  };
+
   const login = async (
     identifier: string,
     password: string
   ): Promise<{ success: boolean; error?: string; user?: SystemUser }> => {
-    const cleanId = identifier.trim().toLowerCase();
-    const cleanPass = password.trim();
-    if (!cleanId || !cleanPass) {
-      return { success: false, error: 'يرجى إدخال الكود الوظيفي أو رقم الموبايل وكلمة المرور' };
+    const res = await loginWithSupabaseAuth(identifier, password);
+    if (!res.success || !res.user) {
+      return { success: false, error: res.error || 'بيانات الدخول غير صحيحة' };
     }
 
-    const activeUsers = usersRef.current;
-    const foundUser = activeUsers.find(
-      u =>
-        u.employeeCode.trim().toLowerCase() === cleanId ||
-        u.phone.trim() === cleanId ||
-        (u.branchCode && u.branchCode.trim().toLowerCase() === cleanId)
-    );
-
-    if (!foundUser) {
-      return { success: false, error: 'بيانات الدخول غير صحيحة' };
-    }
-
-    const isMatch = await verifyPasswordAsync(foundUser.password, cleanPass);
-    if (!isMatch) {
-      return { success: false, error: 'بيانات الدخول غير صحيحة' };
-    }
-
-    if (!foundUser.isActive) {
-      return { success: false, error: 'هذا الحساب موقوف حالياً من قبل مدير النظام. يرجى مراجعة الإدارة.' };
-    }
-
-    const nowStr = new Date().toLocaleString('ar-EG');
-    const hashedPass = isPasswordHashed(foundUser.password)
-      ? foundUser.password
-      : await hashPasswordAsync(cleanPass);
-
-    const updatedStoredUser: SystemUser = {
-      ...foundUser,
-      password: hashedPass,
-      lastLoginAt: nowStr
-    };
-    const sessionUser: SystemUser = {
-      ...updatedStoredUser,
-      password: ''
-    };
-
-    const nextUsers = activeUsers.map(u => (u.id === foundUser.id ? updatedStoredUser : u));
-    usersRef.current = nextUsers;
-    setUsers(nextUsers);
-    safeSetLocalStorage('tay_group_v2_users', nextUsers);
+    const sessionUser = res.user;
     setCurrentUser(sessionUser);
-    safeSetLocalStorage('tay_group_v2_current_user', sessionUser);
-
-    if (sessionUser.role === 'branch_user') {
-      if (sessionUser.branchId) {
-        setSelectedBranchId(sessionUser.branchId);
-      }
-      setActiveTab('events');
-    } else if (sessionUser.role === 'company_promoter') {
-      if (sessionUser.branchId) {
-        setSelectedBranchId(sessionUser.branchId);
-      }
-      setActiveTab('promoter_portal');
-    } else {
-      setActiveTab('overview');
-    }
+    setBootstrapStatus('ready');
+    setBootstrapError(null);
+    applyPostLoginRoute(sessionUser, false);
+    await loadFromSupabase(sessionUser);
 
     return { success: true, user: sessionUser };
   };
 
-  const logout = () => {
+  const logout = async () => {
+    await logoutFromSupabaseAuth();
     setCurrentUser(null);
+    usersRef.current = [];
+    setUsers([]);
+    setCompanies([]);
+    setBookings([]);
+    setEvents([]);
+    setPermanentPromoters([]);
+    setInspections([]);
+    setFieldReports([]);
+    setBranchSlots([]);
+    setPromoterAttendanceLogs([]);
     localStorage.removeItem('tay_group_v2_current_user');
+    localStorage.removeItem('tay_group_v2_users');
+    localStorage.removeItem('tay_group_v2_companies');
+    localStorage.removeItem('tay_group_v2_bookings');
+    localStorage.removeItem('tay_group_v2_events');
+    localStorage.removeItem('tay_group_v2_permanent_promoters');
+    localStorage.removeItem('tay_group_v2_inspections');
+    localStorage.removeItem('tay_group_v2_reports');
+    localStorage.removeItem('tay_group_v2_branch_slots');
+    localStorage.removeItem('tay_group_v2_promoter_attendance');
+    await refreshBootstrapStatus();
   };
 
-  const addUser = async (userData: Omit<SystemUser, 'id' | 'createdAt'>): Promise<SystemUser> => {
-    const hashedPassword = await hashPasswordAsync(userData.password);
-    const newUser: SystemUser = {
-      ...userData,
-      password: hashedPassword,
-      id: `usr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      createdAt: new Date().toISOString().split('T')[0]
-    };
-    const nextUsers = [newUser, ...usersRef.current];
-    usersRef.current = nextUsers;
-    setUsers(nextUsers);
-    safeSetLocalStorage('tay_group_v2_users', nextUsers);
-    return newUser;
-  };
+  const addUser = async (
+    userData: Omit<SystemUser, 'id' | 'createdAt'>
+  ): Promise<{ success: boolean; user?: SystemUser; error?: string }> => {
+    const res = await adminUpsertAppUserViaRpc({
+      employeeCode: userData.employeeCode,
+      phone: userData.phone,
+      password: userData.password,
+      name: userData.name,
+      role: userData.role,
+      jobTitle: userData.jobTitle,
+      isActive: userData.isActive,
+      branchId: userData.branchId,
+      branchName: userData.branchName,
+      branchCode: userData.branchCode,
+      companyName: userData.companyName,
+      promoterName: userData.promoterName,
+      permissions: userData.permissions,
+      notes: userData.notes
+    });
 
-  const updateUser = async (id: string, updated: Partial<SystemUser>) => {
-    const resolvedUpdate: Partial<SystemUser> = { ...updated };
-    if (typeof resolvedUpdate.password === 'string' && resolvedUpdate.password.trim()) {
-      resolvedUpdate.password = await hashPasswordAsync(resolvedUpdate.password);
-    } else {
-      delete resolvedUpdate.password;
+    if (!res.success || !res.user) {
+      notifyEventsAction('error', res.error || 'تعذر إنشاء الحساب في قاعدة البيانات.');
+      return { success: false, error: res.error };
     }
 
-    const nextUsers = usersRef.current.map(u => (u.id === id ? { ...u, ...resolvedUpdate } : u));
+    const nextUsers = [res.user, ...usersRef.current.filter(u => u.id !== res.user!.id)];
     usersRef.current = nextUsers;
     setUsers(nextUsers);
-    safeSetLocalStorage('tay_group_v2_users', nextUsers);
+    return { success: true, user: res.user };
   };
 
-  const toggleUserActive = (id: string) => {
+  const updateUser = async (
+    id: string,
+    updated: Partial<SystemUser>
+  ): Promise<{ success: boolean; error?: string }> => {
+    const existing = usersRef.current.find(u => u.id === id);
+    if (!existing) return { success: false, error: 'تعذر العثور على المستخدم.' };
+
+    const merged = { ...existing, ...updated };
+    const res = await adminUpsertAppUserViaRpc({
+      id: existing.id,
+      employeeCode: merged.employeeCode,
+      phone: merged.phone,
+      password: typeof updated.password === 'string' && updated.password.trim() ? updated.password.trim() : undefined,
+      name: merged.name,
+      role: merged.role,
+      jobTitle: merged.jobTitle,
+      isActive: merged.isActive,
+      branchId: merged.branchId,
+      branchName: merged.branchName,
+      branchCode: merged.branchCode,
+      companyName: merged.companyName,
+      promoterName: merged.promoterName,
+      permissions: merged.permissions,
+      notes: merged.notes
+    });
+
+    if (!res.success || !res.user) {
+      notifyEventsAction('error', res.error || 'تعذر تحديث بيانات المستخدم.');
+      return { success: false, error: res.error };
+    }
+
+    const nextUsers = usersRef.current.map(u => (u.id === id ? res.user! : u));
+    usersRef.current = nextUsers;
+    setUsers(nextUsers);
+    return { success: true };
+  };
+
+  const toggleUserActive = async (id: string): Promise<{ success: boolean; error?: string }> => {
+    const res = await adminToggleAppUserActiveViaRpc(id);
+    if (!res.success || res.isActive === undefined) {
+      notifyEventsAction('error', res.error || 'تعذر تحديث حالة الحساب حالياً.');
+      return { success: false, error: res.error };
+    }
+    const nextUsers = usersRef.current.map(u => (u.id === id ? { ...u, isActive: res.isActive! } : u));
+    usersRef.current = nextUsers;
+    setUsers(nextUsers);
+    return { success: true };
+  };
+
+  const deleteUser = async (id: string): Promise<{ success: boolean; error?: string }> => {
     const target = usersRef.current.find(u => u.id === id);
-    if (!target) return;
-    const nextUsers = usersRef.current.map(u => (u.id === id ? { ...u, isActive: !u.isActive } : u));
-    usersRef.current = nextUsers;
-    setUsers(nextUsers);
-    safeSetLocalStorage('tay_group_v2_users', nextUsers);
-  };
-
-  const deleteUser = (id: string) => {
-    const deletedUser = usersRef.current.find(u => u.id === id);
+    const res = await adminDeleteAppUserViaRpc(id);
+    if (!res.success) {
+      notifyEventsAction('error', res.error || 'تعذر حذف الحساب من السحابة.');
+      return { success: false, error: res.error };
+    }
     const nextUsers = usersRef.current.filter(u => u.id !== id);
     usersRef.current = nextUsers;
     setUsers(nextUsers);
-    safeSetLocalStorage('tay_group_v2_users', nextUsers);
-    notifyEventsAction('success', `تم حذف المستخدم "${deletedUser?.name || ''}" بنجاح ✓`);
+    notifyEventsAction('success', `تم حذف المستخدم "${target?.name || ''}" نهائياً بنجاح ✓`);
+    return { success: true };
   };
 
-  const generateAllBranchAccounts = async (initialPassword: string): Promise<number> => {
+  const generateAllBranchAccounts = async (
+    initialPassword: string
+  ): Promise<{ success: boolean; count: number; error?: string }> => {
     const cleanPass = initialPassword.trim();
-    if (cleanPass.length < 8) return 0;
-
-    const hashedPass = await hashPasswordAsync(cleanPass);
-    const existingCodes = new Set(usersRef.current.map(u => u.employeeCode.toUpperCase()));
-    const today = new Date().toISOString().split('T')[0];
-    const createdUsers: SystemUser[] = [];
-
-    branches.forEach((branch, idx) => {
-      const codeUpper = branch.code.toUpperCase();
-      if (!existingCodes.has(codeUpper)) {
-        existingCodes.add(codeUpper);
-        createdUsers.push({
-          id: `usr-branch-${branch.code.toLowerCase()}-${Date.now()}-${idx}`,
-          employeeCode: branch.code,
-          phone: branch.phone || `0100999${String(idx + 1).padStart(4, '0')}`,
-          password: hashedPass,
-          name: `مدير ${branch.name}`,
-          role: 'branch_user',
-          jobTitle: `حساب فرع (${branch.code})`,
-          isActive: true,
-          branchId: branch.id,
-          branchName: branch.name,
-          branchCode: branch.code,
-          permissions: getDefaultPermissionsForRole('branch_user'),
-          createdAt: today,
-          notes: 'حساب فرع لمعرفة إيفينتات الفرع ومراجعة أدوات وقرارات التفتيش الصيدلي وصور وأماكن الإيجارات فقط'
-        });
-      }
-    });
-
-    if (createdUsers.length > 0) {
-      const nextUsers = [...usersRef.current, ...createdUsers];
-      usersRef.current = nextUsers;
-      setUsers(nextUsers);
-      safeSetLocalStorage('tay_group_v2_users', nextUsers);
+    if (cleanPass.length < 8) {
+      return { success: false, count: 0, error: 'يجب أن لا تقل كلمة المرور عن 8 أحرف.' };
     }
 
-    return createdUsers.length;
+    // التأكد من وجود الفروع في السحابة قبل توليد الحسابات لها
+    await bulkUploadBranchesToSupabase(branchesRef.current);
+    const res = await adminGenerateBranchAccountsViaRpc(cleanPass);
+    if (!res.success) {
+      notifyEventsAction('error', res.error || 'تعذر توليد حسابات الفروع.');
+      return res;
+    }
+
+    const refreshed = await fetchAppUsersFromSupabase();
+    if (refreshed) {
+      usersRef.current = refreshed;
+      setUsers(refreshed);
+    }
+    return res;
   };
 
   const addClassTier = (newClass: string) => {
@@ -3762,8 +3804,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   ): Promise<{ success: boolean; cloudCleared: boolean; message: string }> => {
     setIsSyncingToCloud(true);
     try {
-      const cleanedUsers = users.filter(u => !DEMO_SEED_USER_IDS.has(u.id));
-
       companiesRef.current = [];
       eventsRef.current = [];
       pendingEventMutationIdsRef.current.clear();
@@ -3776,12 +3816,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setFieldReports([]);
       setBranchSlots([]);
       setPromoterAttendanceLogs([]);
-      setUsers(cleanedUsers);
-
-      if (currentUser && DEMO_SEED_USER_IDS.has(currentUser.id)) {
-        setCurrentUser(null);
-        localStorage.removeItem('tay_group_v2_current_user');
-      }
 
       localStorage.removeItem('tay_group_v2_companies');
       localStorage.removeItem('tay_group_v2_bookings');
@@ -3792,7 +3826,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       localStorage.removeItem('tay_group_v2_branch_slots');
       localStorage.removeItem('tay_group_v2_promoter_attendance');
       localStorage.removeItem('tay_recent_event_requests_v1');
-      safeSetLocalStorage('tay_group_v2_users', cleanedUsers);
       safeSetLocalStorage(DEMO_CLEARED_VERSION, 'true');
 
       if (includeBranches) {
@@ -3801,7 +3834,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
 
       let cloudCleared = false;
-      let message = 'تم مسح جميع البيانات المؤقتة والتجريبية محلياً بنجاح مع الحفاظ على شبكة الفروع الـ 75 وقوالب التفتيش وحساب مدير النظام.';
+      let message = 'تم مسح جميع البيانات المؤقتة والتجريبية محلياً بنجاح مع الحفاظ على شبكة الفروع الـ 75 وقوالب التفتيش وحسابات النظام.';
 
       if (getSupabaseConfig().isConfigured) {
         const cloudRes = await clearTransactionalDataFromSupabase({
@@ -3812,7 +3845,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         });
         cloudCleared = cloudRes.success;
         if (cloudRes.success) {
-          message = 'تم مسح البيانات المؤقتة بنجاح مع الحفاظ على الفروع الـ 75 وقوالب التفتيش وحساب مدير النظام.';
+          message = 'تم مسح البيانات المؤقتة بنجاح مع الحفاظ على الفروع الـ 75 وقوالب التفتيش وحسابات النظام.';
           setSupabaseStatus('connected');
           setSupabaseMessage(message);
         } else {
@@ -3854,6 +3887,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         spaceCategories,
         users,
         currentUser,
+        authChecking,
+        bootstrapStatus,
+        bootstrapError,
+        refreshBootstrapStatus,
+        bootstrapFirstAdmin,
         promoterAttendanceLogs,
         login,
         logout,

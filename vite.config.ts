@@ -22,7 +22,6 @@ export default defineConfig(() => {
       hmr: process.env.DISABLE_HMR !== 'true',
       // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
-      // Note: /supabase-api is handled by Express in server.ts using process.env.SUPABASE_SERVICE_ROLE_KEY
     },
   };
 });
