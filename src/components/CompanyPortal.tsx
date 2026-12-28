@@ -14,6 +14,7 @@ import {
 } from '../lib/supabase';
 import { Branch, BranchSpaceSlot } from '../types';
 import { PhotoRenderer } from './PhotoRenderer';
+import { todayInCairo, addDaysInCairo } from '../lib/dateUtils';
 import {
   Building2,
   Store,
@@ -47,12 +48,9 @@ import {
   Send
 } from 'lucide-react';
 
-// دالة مساعدة لإضافة أيام لتاريخ معين بصيغة YYYY-MM-DD
+// دالة مساعدة لإضافة أيام لتاريخ معين بصيغة YYYY-MM-DD (بتوقيت القاهرة)
 const addDaysToDateStr = (dateStr: string, days: number): string => {
-  const d = new Date(dateStr || new Date().toISOString().split('T')[0]);
-  if (isNaN(d.getTime())) return new Date().toISOString().split('T')[0];
-  d.setDate(d.getDate() + days);
-  return d.toISOString().split('T')[0];
+  return addDaysInCairo(dateStr || todayInCairo(), days);
 };
 
 // مطابقة نوع المساحة المختار في البوابة مع نوع المساحة المصورة بالفرع
@@ -137,7 +135,7 @@ export const CompanyPortal: React.FC<CompanyPortalProps> = ({
   // ============================================================================
   // بيانات الصفحة الثانية: اختيار الفروع والكلاسات وتحديد الواجهات والأماكن المراد إيجارها
   // ============================================================================
-  const todayStr = useMemo(() => new Date().toISOString().split('T')[0], []);
+  const todayStr = useMemo(() => todayInCairo(), []);
   const [startDate, setStartDate] = useState<string>(todayStr);
   const [endDate, setEndDate] = useState<string>(() => addDaysToDateStr(todayStr, 30));
 

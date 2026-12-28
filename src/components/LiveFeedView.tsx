@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useApp } from '../context/AppContext';
 import { PhotoRenderer } from './PhotoRenderer';
+import { isPendingMediaRef } from '../lib/offlineMediaQueue';
 import { 
   Camera, 
   Plus, 
@@ -21,7 +22,7 @@ import {
 import { FieldTaskReport } from '../types';
 
 export const LiveFeedView: React.FC = () => {
-  const { fieldReports, branches, addFieldReport, uploadPhoto } = useApp();
+  const { fieldReports, branches, addFieldReport, uploadPhoto, slicePagination, loadMoreSlice } = useApp();
 
   const [filterCat, setFilterCat] = useState<string>('all');
   const [search, setSearch] = useState<string>('');
@@ -173,6 +174,7 @@ export const LiveFeedView: React.FC = () => {
           </button>
         </div>
       ) : (
+        <>
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-2 gap-5">
           {filteredReports.map((rep) => (
             <div
@@ -185,6 +187,7 @@ export const LiveFeedView: React.FC = () => {
                   photoKey={rep.photoUrl}
                   title={rep.title}
                   category={rep.category}
+                  uploadFolder="reports"
                   className="w-full h-52"
                 />
 
@@ -232,6 +235,19 @@ export const LiveFeedView: React.FC = () => {
             </div>
           ))}
         </div>
+        {slicePagination.fieldReports?.hasMore && (
+          <div className="flex justify-center pt-2">
+            <button
+              type="button"
+              disabled={slicePagination.fieldReports.loading}
+              onClick={() => loadMoreSlice('fieldReports')}
+              className="px-5 py-2 rounded-lg bg-white border border-slate-300 hover:bg-slate-50 disabled:opacity-50 text-xs font-bold text-slate-700 shadow-2xs cursor-pointer"
+            >
+              {slicePagination.fieldReports.loading ? 'جاري التحميل...' : 'تحميل المزيد من التقارير الميدانية'}
+            </button>
+          </div>
+        )}
+        </>
       )}
 
       {/* نافذة رفع تقرير ميداني جديد */}
@@ -268,7 +284,7 @@ export const LiveFeedView: React.FC = () => {
                       const val = e.target.value as FieldTaskReport['category'];
                       setFormCategory(val);
                       const hasRealPhoto =
-                        uploadedPhotoUrl.startsWith('http') || uploadedPhotoUrl.startsWith('data:image');
+                        uploadedPhotoUrl.startsWith('http') || isPendingMediaRef(uploadedPhotoUrl);
                       if (!hasRealPhoto) {
                         if (val === 'تركيب واجهة') setUploadedPhotoUrl('facade');
                         else if (val === 'تجهيز أرفف') setUploadedPhotoUrl('shelf');
@@ -344,15 +360,18 @@ export const LiveFeedView: React.FC = () => {
                       </>
                     )}
                   </label>
-                  {(uploadedPhotoUrl.startsWith('http') || uploadedPhotoUrl.startsWith('data:image')) && (
+                  {(uploadedPhotoUrl.startsWith('http') || isPendingMediaRef(uploadedPhotoUrl)) && (
                     <div className="pt-1">
-                      <img
-                        src={uploadedPhotoUrl}
-                        alt="معاينة التوثيق"
-                        className="h-24 w-auto mx-auto rounded object-cover border border-emerald-300"
+                      <PhotoRenderer
+                        photoKey={uploadedPhotoUrl}
+                        title="معاينة التوثيق"
+                        enableEditor={false}
+                        className="h-24 w-36 mx-auto rounded border border-emerald-300"
                       />
                       <span className="text-[11px] font-bold text-emerald-700 block mt-1">
-                        ✓ تم رفع وتوثيق الصورة في السحابة بنجاح
+                        {isPendingMediaRef(uploadedPhotoUrl)
+                          ? '✓ تم حفظ الصورة محلياً وسيتم رفعها للسحابة فور توفر الإنترنت'
+                          : '✓ تم رفع وتوثيق الصورة في السحابة بنجاح'}
                       </span>
                     </div>
                   )}

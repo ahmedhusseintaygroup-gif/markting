@@ -1,5 +1,8 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useApp } from '../context/AppContext';
+import { PhotoRenderer } from './PhotoRenderer';
+import { todayInCairo } from '../lib/dateUtils';
+import { isPendingMediaRef } from '../lib/offlineMediaQueue';
 import { 
   ShieldCheck, 
   CheckCircle2, 
@@ -105,7 +108,9 @@ export const InspectionView: React.FC = () => {
     deleteInspectionTemplateItem,
     resetInspectionTemplatesToDefault,
     selectedBranchId,
-    uploadPhoto
+    uploadPhoto,
+    slicePagination,
+    loadMoreSlice
   } = useApp();
 
   const isBranchUser = currentUser?.role === 'branch_user';
@@ -552,7 +557,7 @@ export const InspectionView: React.FC = () => {
         branchName: branch.name,
         branchCode: branch.code,
         auditorName,
-        inspectionDate: new Date().toISOString().split('T')[0],
+        inspectionDate: todayInCairo(),
         inspectionType,
         totalItems: auditItems.length,
         compliantItems: compliantCount,
@@ -757,6 +762,7 @@ export const InspectionView: React.FC = () => {
               </button>
             </div>
           ) : (
+            <>
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
               {inspections.map((insp) => {
               const toolsCount = insp.items.filter(i => normalizeCategoryKey(i.category) === 'tools').length;
@@ -830,6 +836,19 @@ export const InspectionView: React.FC = () => {
               );
             })}
           </div>
+          {slicePagination.inspections?.hasMore && (
+            <div className="flex justify-center pt-2">
+              <button
+                type="button"
+                disabled={slicePagination.inspections.loading}
+                onClick={() => loadMoreSlice('inspections')}
+                className="px-5 py-2 rounded-lg bg-white border border-slate-300 hover:bg-slate-50 disabled:opacity-50 text-xs font-bold text-slate-700 shadow-2xs cursor-pointer"
+              >
+                {slicePagination.inspections.loading ? 'جاري التحميل...' : 'تحميل المزيد من تقارير التفتيش'}
+              </button>
+            </div>
+          )}
+            </>
           )}
 
           {/* نافذة تفاصيل سجل تفتيش سابق مقسمة حسب الأقسام الثلاثة */}
@@ -926,12 +945,14 @@ export const InspectionView: React.FC = () => {
                                     ملاحظة المفتش: {item.notes}
                                   </span>
                                 )}
-                                {item.photoUrl && (item.photoUrl.startsWith('http') || item.photoUrl.startsWith('data:image')) && (
+                                {item.photoUrl && (item.photoUrl.startsWith('http') || isPendingMediaRef(item.photoUrl)) && (
                                   <div className="pt-1">
-                                    <img
-                                      src={item.photoUrl}
-                                      alt={item.itemDescription}
-                                      className="h-16 w-24 object-cover rounded border border-slate-300"
+                                    <PhotoRenderer
+                                      photoKey={item.photoUrl}
+                                      title={item.itemDescription}
+                                      uploadFolder="inspections"
+                                      enableEditor={false}
+                                      className="h-16 w-24 rounded border border-slate-300"
                                     />
                                   </div>
                                 )}
@@ -1844,11 +1865,13 @@ export const InspectionView: React.FC = () => {
                               />
 
                               <div className="flex items-center gap-2 shrink-0 self-end sm:self-auto">
-                                {item.photoUrl && (item.photoUrl.startsWith('http') || item.photoUrl.startsWith('data:image')) && (
-                                  <img
-                                    src={item.photoUrl}
-                                    alt="توثيق"
-                                    className="h-8 w-10 object-cover rounded border border-teal-400"
+                                {item.photoUrl && (item.photoUrl.startsWith('http') || isPendingMediaRef(item.photoUrl)) && (
+                                  <PhotoRenderer
+                                    photoKey={item.photoUrl}
+                                    title={item.itemDescription}
+                                    uploadFolder="inspections"
+                                    enableEditor={false}
+                                    className="h-8 w-10 rounded border border-teal-400"
                                   />
                                 )}
                                 <input

@@ -43,7 +43,12 @@ CREATE TABLE IF NOT EXISTS public.branches (
 ALTER TABLE public.branches ADD COLUMN IF NOT EXISTS branch_code VARCHAR(32);
 ALTER TABLE public.branches ADD COLUMN IF NOT EXISTS name_ar VARCHAR(256);
 ALTER TABLE public.branches ADD COLUMN IF NOT EXISTS location TEXT;
+ALTER TABLE public.branches ADD COLUMN IF NOT EXISTS branch_email TEXT;
+ALTER TABLE public.branches ADD COLUMN IF NOT EXISTS owner_email TEXT;
+ALTER TABLE public.branches ADD COLUMN IF NOT EXISTS eda_manager_email TEXT;
+ALTER TABLE public.branches ADD COLUMN IF NOT EXISTS category_counts JSONB DEFAULT '{}'::jsonb;
 ALTER TABLE public.branches ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
+ALTER TABLE public.branches DROP CONSTRAINT IF EXISTS branches_class_tier_check;
 
 CREATE TABLE IF NOT EXISTS public.partner_companies (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -64,8 +69,31 @@ CREATE TABLE IF NOT EXISTS public.ad_spaces_inventory (
   dimensions VARCHAR(64),
   monthly_base_price DECIMAL(10,2) NOT NULL DEFAULT 0,
   current_status VARCHAR(32) DEFAULT 'vacant',
+  slot_name TEXT,
+  photo_url TEXT DEFAULT 'facade',
+  photos JSONB DEFAULT '[]'::jsonb,
+  assigned_booking_id UUID,
+  assigned_company_name TEXT,
+  assigned_contract_number TEXT,
+  assigned_start_date DATE,
+  assigned_end_date DATE,
+  assigned_artwork_url TEXT,
+  last_updated DATE,
+  notes TEXT,
   created_at TIMESTAMPTZ DEFAULT NOW()
 );
+
+ALTER TABLE public.ad_spaces_inventory ADD COLUMN IF NOT EXISTS slot_name TEXT;
+ALTER TABLE public.ad_spaces_inventory ADD COLUMN IF NOT EXISTS photo_url TEXT DEFAULT 'facade';
+ALTER TABLE public.ad_spaces_inventory ADD COLUMN IF NOT EXISTS photos JSONB DEFAULT '[]'::jsonb;
+ALTER TABLE public.ad_spaces_inventory ADD COLUMN IF NOT EXISTS assigned_booking_id UUID;
+ALTER TABLE public.ad_spaces_inventory ADD COLUMN IF NOT EXISTS assigned_company_name TEXT;
+ALTER TABLE public.ad_spaces_inventory ADD COLUMN IF NOT EXISTS assigned_contract_number TEXT;
+ALTER TABLE public.ad_spaces_inventory ADD COLUMN IF NOT EXISTS assigned_start_date DATE;
+ALTER TABLE public.ad_spaces_inventory ADD COLUMN IF NOT EXISTS assigned_end_date DATE;
+ALTER TABLE public.ad_spaces_inventory ADD COLUMN IF NOT EXISTS assigned_artwork_url TEXT;
+ALTER TABLE public.ad_spaces_inventory ADD COLUMN IF NOT EXISTS last_updated DATE;
+ALTER TABLE public.ad_spaces_inventory ADD COLUMN IF NOT EXISTS notes TEXT;
 
 CREATE TABLE IF NOT EXISTS public.space_bookings (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -101,9 +129,12 @@ CREATE TABLE IF NOT EXISTS public.marketing_events (
   target_sales_revenue DECIMAL(10,2) DEFAULT 0,
   actual_sales_revenue DECIMAL(10,2) DEFAULT 0,
   status VARCHAR(32) DEFAULT 'scheduled',
+  request_number VARCHAR(64),
   notes TEXT,
   created_at TIMESTAMPTZ DEFAULT NOW()
 );
+
+ALTER TABLE public.marketing_events ADD COLUMN IF NOT EXISTS request_number VARCHAR(64);
 
 CREATE TABLE IF NOT EXISTS public.event_promoters (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -185,13 +216,102 @@ CREATE TABLE IF NOT EXISTS public.app_users (
   notes TEXT
 );
 
+-- 11. الجداول المستقلة الجديدة بديلاً عن JSON blobs (__APP_STATE_META__ / __SLOT_META__)
+CREATE TABLE IF NOT EXISTS public.space_categories (
+  id TEXT PRIMARY KEY,
+  name VARCHAR(128) NOT NULL,
+  full_title VARCHAR(256),
+  default_dimensions VARCHAR(64) DEFAULT '4.0م × 2.5م',
+  default_monthly_price DECIMAL(10,2) NOT NULL DEFAULT 15000,
+  class_prices JSONB NOT NULL DEFAULT '{}'::jsonb,
+  description TEXT,
+  default_photo_url TEXT NOT NULL DEFAULT 'facade',
+  photos JSONB NOT NULL DEFAULT '[]'::jsonb,
+  sort_order INT NOT NULL DEFAULT 0,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS public.inspection_templates (
+  id TEXT PRIMARY KEY,
+  category VARCHAR(64) NOT NULL,
+  category_title VARCHAR(128) NOT NULL,
+  item_description TEXT NOT NULL,
+  is_mandatory BOOLEAN NOT NULL DEFAULT TRUE,
+  guidance_notes TEXT,
+  reference_standard TEXT,
+  display_order INT NOT NULL DEFAULT 0,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS public.app_settings (
+  key TEXT PRIMARY KEY,
+  value JSONB NOT NULL DEFAULT '{}'::jsonb,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS public.permanent_promoters (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  promoter_name VARCHAR(128) NOT NULL,
+  promoter_phone VARCHAR(32) NOT NULL DEFAULT '',
+  company_id UUID,
+  company_name VARCHAR(128) NOT NULL,
+  branch_id UUID NOT NULL REFERENCES public.branches(id) ON DELETE CASCADE,
+  branch_name VARCHAR(256),
+  product_line TEXT NOT NULL DEFAULT '',
+  assigned_days JSONB NOT NULL DEFAULT '[]'::jsonb,
+  shift_hours VARCHAR(64) NOT NULL DEFAULT '',
+  monthly_target_sales DECIMAL(12,2) NOT NULL DEFAULT 0,
+  annual_contract_year INT NOT NULL DEFAULT 2026,
+  status VARCHAR(32) NOT NULL DEFAULT 'active',
+  is_active BOOLEAN NOT NULL DEFAULT TRUE,
+  monthly_evaluations JSONB NOT NULL DEFAULT '{}'::jsonb,
+  notes TEXT,
+  last_annual_update DATE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE public.permanent_promoters ADD COLUMN IF NOT EXISTS product_line TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.permanent_promoters ADD COLUMN IF NOT EXISTS status VARCHAR(32) NOT NULL DEFAULT 'active';
+
+CREATE TABLE IF NOT EXISTS public.promoter_attendance (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID REFERENCES public.app_users(id) ON DELETE SET NULL,
+  auth_user_id UUID,
+  promoter_name VARCHAR(128) NOT NULL,
+  promoter_phone VARCHAR(32) NOT NULL DEFAULT '',
+  company_name VARCHAR(128) NOT NULL,
+  branch_id UUID NOT NULL REFERENCES public.branches(id) ON DELETE CASCADE,
+  branch_name VARCHAR(256),
+  event_id UUID REFERENCES public.marketing_events(id) ON DELETE SET NULL,
+  event_title VARCHAR(256),
+  attendance_date DATE NOT NULL,
+  check_in_time VARCHAR(32) NOT NULL,
+  check_out_time VARCHAR(32),
+  status VARCHAR(32) NOT NULL DEFAULT 'present' CHECK (status IN ('present', 'checked_out')),
+  sales_achieved DECIMAL(12,2) NOT NULL DEFAULT 0,
+  notes TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- التسلسلات الرقمية الرسمية لأرقام الطلبات والعقود (PostgreSQL Sequences)
+CREATE SEQUENCE IF NOT EXISTS public.seq_event_request_no START 1001 INCREMENT 1;
+CREATE SEQUENCE IF NOT EXISTS public.seq_portal_request_no START 1001 INCREMENT 1;
+CREATE SEQUENCE IF NOT EXISTS public.seq_contract_no START 1001 INCREMENT 1;
+
 CREATE UNIQUE INDEX IF NOT EXISTS idx_app_users_employee_code_lower
   ON public.app_users (lower(trim(employee_code)));
 
 CREATE INDEX IF NOT EXISTS idx_branches_governorate ON public.branches(governorate);
+CREATE INDEX IF NOT EXISTS idx_slots_branch ON public.ad_spaces_inventory(branch_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_bookings_branch_date ON public.space_bookings(branch_id, start_date, end_date);
 CREATE INDEX IF NOT EXISTS idx_events_branch ON public.marketing_events(branch_id, start_date);
-CREATE INDEX IF NOT EXISTS idx_inspections_branch ON public.pharmacy_inspections(branch_id);
+CREATE INDEX IF NOT EXISTS idx_events_request_number ON public.marketing_events(request_number);
+CREATE INDEX IF NOT EXISTS idx_inspections_branch ON public.pharmacy_inspections(branch_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_reports_branch ON public.field_tasks_reports(branch_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_perm_promoters_branch ON public.permanent_promoters(branch_id);
+CREATE INDEX IF NOT EXISTS idx_attendance_branch_date ON public.promoter_attendance(branch_id, attendance_date DESC);
+CREATE INDEX IF NOT EXISTS idx_attendance_user_date ON public.promoter_attendance(user_id, attendance_date DESC);
 
 -- ============================================================================
 -- 2. Clean Pre-Existing Functions Safely (Prevents PostgreSQL 42P13 Return-Type Errors)
@@ -210,12 +330,16 @@ BEGIN
         'safe_parse_jsonb',
         'build_internal_auth_email',
         'is_active_staff',
+        'my_branch_id',
+        'my_app_user_id',
+        'my_app_role',
         'can_manage_users',
         'is_hq_staff',
         'can_manage_branches',
         'can_write_bookings',
         'can_write_events',
         'can_write_inspections',
+        'next_sequence_code',
         'check_initial_admin_exists',
         'bootstrap_first_admin',
         'resolve_login_email',
@@ -288,6 +412,83 @@ AS $$
     WHERE auth_user_id = auth.uid()
       AND is_active = TRUE
   );
+$$;
+
+CREATE OR REPLACE FUNCTION public.my_branch_id()
+RETURNS UUID
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT branch_id
+  FROM public.app_users
+  WHERE auth_user_id = auth.uid()
+    AND is_active = TRUE
+  LIMIT 1;
+$$;
+
+CREATE OR REPLACE FUNCTION public.my_app_user_id()
+RETURNS UUID
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT id
+  FROM public.app_users
+  WHERE auth_user_id = auth.uid()
+    AND is_active = TRUE
+  LIMIT 1;
+$$;
+
+CREATE OR REPLACE FUNCTION public.my_app_role()
+RETURNS TEXT
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT role
+  FROM public.app_users
+  WHERE auth_user_id = auth.uid()
+    AND is_active = TRUE
+  LIMIT 1;
+$$;
+
+CREATE OR REPLACE FUNCTION public.next_sequence_code(p_kind TEXT)
+RETURNS TEXT
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_kind TEXT := lower(btrim(COALESCE(p_kind, 'contract')));
+  v_year TEXT := to_char(NOW() AT TIME ZONE 'Africa/Cairo', 'YYYY');
+  v_yymmdd TEXT := to_char(NOW() AT TIME ZONE 'Africa/Cairo', 'YYMMDD');
+  v_seq BIGINT;
+BEGIN
+  IF auth.uid() IS NULL OR NOT public.is_active_staff() THEN
+    RAISE EXCEPTION 'FORBIDDEN';
+  END IF;
+
+  IF v_kind = 'contract' THEN
+    v_seq := nextval('public.seq_contract_no');
+    RETURN 'TAY-CNT-' || v_year || '-' || lpad(v_seq::text, 5, '0');
+  ELSIF v_kind = 'event_indoor' THEN
+    v_seq := nextval('public.seq_event_request_no');
+    RETURN 'TAY-IN-' || v_yymmdd || '-' || lpad(v_seq::text, 5, '0');
+  ELSIF v_kind = 'event_outdoor' THEN
+    v_seq := nextval('public.seq_event_request_no');
+    RETURN 'TAY-OUT-' || v_yymmdd || '-' || lpad(v_seq::text, 5, '0');
+  ELSIF v_kind = 'portal' THEN
+    v_seq := nextval('public.seq_portal_request_no');
+    RETURN 'REQ-' || v_yymmdd || '-' || lpad(v_seq::text, 5, '0');
+  ELSE
+    v_seq := nextval('public.seq_event_request_no');
+    RETURN 'TAY-EVT-' || v_yymmdd || '-' || lpad(v_seq::text, 5, '0');
+  END IF;
+END;
 $$;
 
 CREATE OR REPLACE FUNCTION public.can_manage_users()
@@ -407,9 +608,372 @@ AS $$
 $$;
 
 -- ============================================================================
--- 3. Strict Row Level Security (RLS) on All Tables
---    - anon: SELECT ONLY on branches; ZERO direct INSERT/UPDATE/DELETE anywhere
---    - authenticated: active Supabase Auth session mapped to public.app_users
+-- 3. One-Time Idempotent Data Migration & Base64 Cleanup
+--    Migrates __SLOT_META__ & __APP_STATE_META__ out of field_tasks_reports,
+--    cleans existing data:image Base64 strings, and adds DB constraints.
+-- ============================================================================
+
+DO $$
+DECLARE
+  v_meta_row RECORD;
+  v_slot_row RECORD;
+  v_meta_json JSONB;
+  v_slot_json JSONB;
+  v_elem JSONB;
+  v_key TEXT;
+  v_val JSONB;
+  v_branch_uuid UUID;
+  v_fallback_branch UUID;
+  v_idx INT;
+  v_clean_photos JSONB;
+  v_clean_photo TEXT;
+  v_att_uuid UUID;
+BEGIN
+  SELECT id INTO v_fallback_branch FROM public.branches ORDER BY code ASC LIMIT 1;
+
+  -- 3A. Migrate __SLOT_META__ rows from field_tasks_reports -> ad_spaces_inventory columns
+  FOR v_slot_row IN
+    SELECT *
+    FROM public.field_tasks_reports
+    WHERE title = '__SLOT_META__'
+  LOOP
+    v_slot_json := public.safe_parse_jsonb(v_slot_row.notes);
+    v_clean_photo := COALESCE(NULLIF(v_slot_row.photo_url, ''), NULLIF(v_slot_json->>'photoUrl', ''), 'facade');
+    IF v_clean_photo LIKE 'data:image%' THEN
+      v_clean_photo := 'facade';
+    END IF;
+
+    SELECT COALESCE(jsonb_agg(elem), '[]'::jsonb)
+    INTO v_clean_photos
+    FROM jsonb_array_elements_text(COALESCE(v_slot_json->'photos', '[]'::jsonb)) AS elem
+    WHERE elem NOT LIKE 'data:image%';
+
+    UPDATE public.ad_spaces_inventory
+    SET slot_name = COALESCE(NULLIF(v_slot_json->>'slotNumberOrName', ''), slot_name, code_name),
+        photo_url = v_clean_photo,
+        photos = v_clean_photos,
+        assigned_booking_id = CASE
+          WHEN COALESCE(v_slot_json->>'assignedBookingId', '') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+            THEN (v_slot_json->>'assignedBookingId')::uuid
+          ELSE assigned_booking_id
+        END,
+        assigned_company_name = COALESCE(NULLIF(v_slot_json->>'assignedCompanyName', ''), assigned_company_name),
+        assigned_contract_number = COALESCE(NULLIF(v_slot_json->>'assignedContractNumber', ''), assigned_contract_number),
+        assigned_start_date = CASE
+          WHEN COALESCE(v_slot_json->>'assignedStartDate', '') ~ '^\d{4}-\d{2}-\d{2}$' THEN (v_slot_json->>'assignedStartDate')::date
+          ELSE assigned_start_date
+        END,
+        assigned_end_date = CASE
+          WHEN COALESCE(v_slot_json->>'assignedEndDate', '') ~ '^\d{4}-\d{2}-\d{2}$' THEN (v_slot_json->>'assignedEndDate')::date
+          ELSE assigned_end_date
+        END,
+        assigned_artwork_url = CASE
+          WHEN COALESCE(v_slot_json->>'assignedArtworkUrl', '') LIKE 'data:image%' THEN NULL
+          ELSE COALESCE(NULLIF(v_slot_json->>'assignedArtworkUrl', ''), assigned_artwork_url)
+        END,
+        last_updated = CASE
+          WHEN COALESCE(v_slot_json->>'lastUpdated', '') ~ '^\d{4}-\d{2}-\d{2}$' THEN (v_slot_json->>'lastUpdated')::date
+          WHEN v_slot_row.timestamp ~ '^\d{4}-\d{2}-\d{2}$' THEN v_slot_row.timestamp::date
+          ELSE last_updated
+        END,
+        notes = COALESCE(NULLIF(v_slot_json->>'notes', ''), notes)
+    WHERE id::text = COALESCE(NULLIF(v_slot_row.assigned_staff, ''), NULLIF(v_slot_json->>'id', ''));
+  END LOOP;
+
+  -- 3B. Migrate __APP_STATE_META__ row into normalized tables
+  FOR v_meta_row IN
+    SELECT *
+    FROM public.field_tasks_reports
+    WHERE id = 'aaaaaaaa-aaaa-4aaa-8aaa-000000000001'::uuid
+       OR title = '__APP_STATE_META__'
+  LOOP
+    v_meta_json := public.safe_parse_jsonb(v_meta_row.notes);
+
+    -- availableClasses -> app_settings
+    IF jsonb_typeof(v_meta_json->'availableClasses') = 'array' AND jsonb_array_length(v_meta_json->'availableClasses') > 0 THEN
+      INSERT INTO public.app_settings (key, value, updated_at)
+      VALUES ('available_classes', v_meta_json->'availableClasses', NOW())
+      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW();
+    END IF;
+
+    -- spaceCategories -> space_categories
+    IF jsonb_typeof(v_meta_json->'spaceCategories') = 'array' THEN
+      v_idx := 0;
+      FOR v_elem IN SELECT * FROM jsonb_array_elements(v_meta_json->'spaceCategories')
+      LOOP
+        v_idx := v_idx + 1;
+        v_clean_photo := COALESCE(NULLIF(v_elem->>'defaultPhotoUrl', ''), 'facade');
+        IF v_clean_photo LIKE 'data:image%' THEN
+          v_clean_photo := 'facade';
+        END IF;
+        SELECT COALESCE(jsonb_agg(p), '[]'::jsonb)
+        INTO v_clean_photos
+        FROM jsonb_array_elements_text(COALESCE(v_elem->'photos', '[]'::jsonb)) AS p
+        WHERE p NOT LIKE 'data:image%';
+
+        INSERT INTO public.space_categories (
+          id, name, full_title, default_dimensions, default_monthly_price,
+          class_prices, description, default_photo_url, photos, sort_order, updated_at
+        ) VALUES (
+          COALESCE(NULLIF(v_elem->>'id', ''), 'cat-' || v_idx::text),
+          left(COALESCE(NULLIF(v_elem->>'name', ''), 'مساحة إعلانية'), 128),
+          left(COALESCE(NULLIF(v_elem->>'fullTitle', ''), NULLIF(v_elem->>'name', ''), 'مساحة إعلانية'), 256),
+          left(COALESCE(NULLIF(v_elem->>'defaultDimensions', ''), '4.0م × 2.5م'), 64),
+          COALESCE((v_elem->>'defaultMonthlyPrice')::numeric, 15000),
+          COALESCE(v_elem->'classPrices', '{}'::jsonb),
+          NULLIF(v_elem->>'description', ''),
+          v_clean_photo,
+          v_clean_photos,
+          v_idx,
+          NOW()
+        )
+        ON CONFLICT (id) DO NOTHING;
+      END LOOP;
+    END IF;
+
+    -- inspectionTemplates -> inspection_templates
+    IF jsonb_typeof(v_meta_json->'inspectionTemplates') = 'array' THEN
+      v_idx := 0;
+      FOR v_elem IN SELECT * FROM jsonb_array_elements(v_meta_json->'inspectionTemplates')
+      LOOP
+        v_idx := v_idx + 1;
+        INSERT INTO public.inspection_templates (
+          id, category, category_title, item_description, is_mandatory,
+          guidance_notes, reference_standard, display_order, updated_at
+        ) VALUES (
+          COALESCE(NULLIF(v_elem->>'id', ''), 'tmpl-' || v_idx::text),
+          left(COALESCE(NULLIF(v_elem->>'category', ''), 'tools'), 64),
+          left(COALESCE(NULLIF(v_elem->>'categoryTitle', ''), 'الأدوات والتجهيزات الصيدلية'), 128),
+          COALESCE(NULLIF(v_elem->>'itemDescription', ''), 'بند تدقيق صيدلي'),
+          COALESCE((v_elem->>'isMandatory')::boolean, TRUE),
+          NULLIF(v_elem->>'guidanceNotes', ''),
+          NULLIF(v_elem->>'referenceStandard', ''),
+          COALESCE((v_elem->>'displayOrder')::int, v_idx),
+          NOW()
+        )
+        ON CONFLICT (id) DO NOTHING;
+      END LOOP;
+    END IF;
+
+    -- branchClassOverrides & branchEmailOverrides -> branches columns
+    IF jsonb_typeof(v_meta_json->'branchClassOverrides') = 'object' THEN
+      FOR v_key, v_val IN SELECT * FROM jsonb_each(v_meta_json->'branchClassOverrides')
+      LOOP
+        UPDATE public.branches
+        SET class_tier = left(btrim(v_val #>> '{}'), 32)
+        WHERE upper(code) = upper(v_key) AND NULLIF(btrim(v_val #>> '{}'), '') IS NOT NULL;
+      END LOOP;
+    END IF;
+
+    IF jsonb_typeof(v_meta_json->'branchEmailOverrides') = 'object' THEN
+      FOR v_key, v_val IN SELECT * FROM jsonb_each(v_meta_json->'branchEmailOverrides')
+      LOOP
+        UPDATE public.branches
+        SET branch_email = COALESCE(NULLIF(v_val->>'branchEmail', ''), branch_email),
+            owner_email = COALESCE(NULLIF(v_val->>'ownerEmail', ''), owner_email),
+            eda_manager_email = COALESCE(NULLIF(v_val->>'edaManagerEmail', ''), eda_manager_email)
+        WHERE upper(code) = upper(v_key);
+      END LOOP;
+    END IF;
+
+    -- permanentPromoters -> permanent_promoters
+    IF jsonb_typeof(v_meta_json->'permanentPromoters') = 'array' THEN
+      FOR v_elem IN SELECT * FROM jsonb_array_elements(v_meta_json->'permanentPromoters')
+      LOOP
+        SELECT id INTO v_branch_uuid
+        FROM public.branches
+        WHERE id::text = COALESCE(v_elem->>'branchId', '')
+           OR upper(code) = upper(COALESCE(v_elem->>'branchId', ''))
+           OR name = COALESCE(v_elem->>'branchName', '')
+        LIMIT 1;
+        IF v_branch_uuid IS NULL THEN
+          v_branch_uuid := v_fallback_branch;
+        END IF;
+        IF v_branch_uuid IS NOT NULL THEN
+          v_att_uuid := CASE
+            WHEN COALESCE(v_elem->>'id', '') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+              THEN (v_elem->>'id')::uuid
+            ELSE gen_random_uuid()
+          END;
+          INSERT INTO public.permanent_promoters (
+            id, promoter_name, promoter_phone, company_id, company_name,
+            branch_id, branch_name, assigned_days, shift_hours, monthly_target_sales,
+            annual_contract_year, is_active, monthly_evaluations, notes, last_annual_update
+          ) VALUES (
+            v_att_uuid,
+            left(COALESCE(NULLIF(v_elem->>'promoterName', ''), 'بروموتر دائم'), 128),
+            left(COALESCE(v_elem->>'promoterPhone', ''), 32),
+            CASE
+              WHEN COALESCE(v_elem->>'companyId', '') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+                THEN (v_elem->>'companyId')::uuid
+              ELSE NULL
+            END,
+            left(COALESCE(NULLIF(v_elem->>'companyName', ''), 'شركة شريكة'), 128),
+            v_branch_uuid,
+            NULLIF(v_elem->>'branchName', ''),
+            COALESCE(v_elem->'assignedDays', '[]'::jsonb),
+            left(COALESCE(v_elem->>'shiftHours', ''), 64),
+            COALESCE((v_elem->>'monthlyTargetSales')::numeric, 0),
+            COALESCE((v_elem->>'annualContractYear')::int, 2026),
+            COALESCE(v_elem->>'status', 'active') <> 'paused',
+            COALESCE(v_elem->'monthlyEvaluations', '{}'::jsonb),
+            NULLIF(v_elem->>'notes', ''),
+            CASE
+              WHEN COALESCE(v_elem->>'lastAnnualUpdate', '') ~ '^\d{4}-\d{2}-\d{2}$' THEN (v_elem->>'lastAnnualUpdate')::date
+              ELSE NULL
+            END
+          )
+          ON CONFLICT (id) DO NOTHING;
+        END IF;
+      END LOOP;
+    END IF;
+
+    -- promoterAttendanceLogs -> promoter_attendance
+    IF jsonb_typeof(v_meta_json->'promoterAttendanceLogs') = 'array' THEN
+      FOR v_elem IN SELECT * FROM jsonb_array_elements(v_meta_json->'promoterAttendanceLogs')
+      LOOP
+        SELECT id INTO v_branch_uuid
+        FROM public.branches
+        WHERE id::text = COALESCE(v_elem->>'branchId', '')
+           OR upper(code) = upper(COALESCE(v_elem->>'branchId', ''))
+           OR name = COALESCE(v_elem->>'branchName', '')
+        LIMIT 1;
+        IF v_branch_uuid IS NULL THEN
+          v_branch_uuid := v_fallback_branch;
+        END IF;
+        IF v_branch_uuid IS NOT NULL THEN
+          v_att_uuid := CASE
+            WHEN COALESCE(v_elem->>'id', '') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+              THEN (v_elem->>'id')::uuid
+            ELSE gen_random_uuid()
+          END;
+          INSERT INTO public.promoter_attendance (
+            id, user_id, promoter_name, promoter_phone, company_name,
+            branch_id, branch_name, event_title, attendance_date,
+            check_in_time, check_out_time, status, sales_achieved, notes
+          ) VALUES (
+            v_att_uuid,
+            CASE
+              WHEN COALESCE(v_elem->>'userId', '') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+                AND EXISTS (SELECT 1 FROM public.app_users WHERE id = (v_elem->>'userId')::uuid)
+                THEN (v_elem->>'userId')::uuid
+              ELSE NULL
+            END,
+            left(COALESCE(NULLIF(v_elem->>'promoterName', ''), 'بروموتر'), 128),
+            left(COALESCE(v_elem->>'promoterPhone', ''), 32),
+            left(COALESCE(NULLIF(v_elem->>'companyName', ''), 'شركة شريكة'), 128),
+            v_branch_uuid,
+            NULLIF(v_elem->>'branchName', ''),
+            NULLIF(v_elem->>'eventTitle', ''),
+            CASE
+              WHEN COALESCE(v_elem->>'date', '') ~ '^\d{4}-\d{2}-\d{2}$' THEN (v_elem->>'date')::date
+              ELSE (NOW() AT TIME ZONE 'Africa/Cairo')::date
+            END,
+            left(COALESCE(NULLIF(v_elem->>'checkInTime', ''), '09:00'), 32),
+            NULLIF(left(COALESCE(v_elem->>'checkOutTime', ''), 32), ''),
+            CASE WHEN COALESCE(v_elem->>'status', 'present') = 'checked_out' THEN 'checked_out' ELSE 'present' END,
+            COALESCE((v_elem->>'salesAchieved')::numeric, 0),
+            COALESCE(v_elem->>'notes', '')
+          )
+          ON CONFLICT (id) DO NOTHING;
+        END IF;
+      END LOOP;
+    END IF;
+  END LOOP;
+
+  -- 3C. Delete synthetic blob marker rows from field_tasks_reports
+  DELETE FROM public.field_tasks_reports
+  WHERE title IN ('__APP_STATE_META__', '__SLOT_META__')
+     OR id = 'aaaaaaaa-aaaa-4aaa-8aaa-000000000001'::uuid;
+
+  -- 3D. Scrub any existing Base64 data:image strings across all media columns
+  UPDATE public.ad_spaces_inventory
+  SET photo_url = CASE WHEN photo_url LIKE 'data:image%' THEN 'facade' ELSE photo_url END,
+      assigned_artwork_url = CASE WHEN assigned_artwork_url LIKE 'data:image%' THEN NULL ELSE assigned_artwork_url END,
+      photos = COALESCE(
+        (SELECT jsonb_agg(p) FROM jsonb_array_elements_text(COALESCE(photos, '[]'::jsonb)) AS p WHERE p NOT LIKE 'data:image%'),
+        '[]'::jsonb
+      )
+  WHERE photo_url LIKE 'data:image%'
+     OR assigned_artwork_url LIKE 'data:image%'
+     OR photos::text LIKE '%data:image%';
+
+  UPDATE public.field_tasks_reports
+  SET photo_url = 'facade'
+  WHERE photo_url LIKE 'data:image%';
+
+  UPDATE public.inspection_checklists
+  SET photo_url = NULL
+  WHERE photo_url LIKE 'data:image%';
+
+  UPDATE public.space_bookings
+  SET artwork_url = NULL
+  WHERE artwork_url LIKE 'data:image%';
+
+  UPDATE public.space_categories
+  SET default_photo_url = CASE WHEN default_photo_url LIKE 'data:image%' THEN 'facade' ELSE default_photo_url END,
+      photos = COALESCE(
+        (SELECT jsonb_agg(p) FROM jsonb_array_elements_text(COALESCE(photos, '[]'::jsonb)) AS p WHERE p NOT LIKE 'data:image%'),
+        '[]'::jsonb
+      )
+  WHERE default_photo_url LIKE 'data:image%'
+     OR photos::text LIKE '%data:image%';
+
+  -- 3E. Backfill marketing_events.request_number from notes JSON safely and deduplicate before UNIQUE index
+  UPDATE public.marketing_events
+  SET request_number = left(btrim(public.safe_parse_jsonb(notes)->>'requestNumber'), 64)
+  WHERE request_number IS NULL
+    AND NULLIF(btrim(public.safe_parse_jsonb(notes)->>'requestNumber'), '') IS NOT NULL;
+
+  WITH ranked AS (
+    SELECT id,
+           request_number,
+           ROW_NUMBER() OVER (PARTITION BY request_number, branch_id ORDER BY created_at ASC, id ASC) AS rn
+    FROM public.marketing_events
+    WHERE request_number IS NOT NULL
+  )
+  UPDATE public.marketing_events e
+  SET request_number = left(e.request_number || '-' || r.rn::text, 64)
+  FROM ranked r
+  WHERE e.id = r.id
+    AND r.rn > 1;
+END $$;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_marketing_events_req_branch
+  ON public.marketing_events (request_number, branch_id)
+  WHERE request_number IS NOT NULL;
+
+-- Prevent Base64 data:image persistence at the database constraint layer
+ALTER TABLE public.ad_spaces_inventory DROP CONSTRAINT IF EXISTS chk_ad_spaces_no_base64;
+ALTER TABLE public.ad_spaces_inventory
+  ADD CONSTRAINT chk_ad_spaces_no_base64
+  CHECK (
+    (photo_url IS NULL OR left(photo_url, 10) <> 'data:image')
+    AND (assigned_artwork_url IS NULL OR left(assigned_artwork_url, 10) <> 'data:image')
+  );
+
+ALTER TABLE public.field_tasks_reports DROP CONSTRAINT IF EXISTS chk_reports_no_base64;
+ALTER TABLE public.field_tasks_reports
+  ADD CONSTRAINT chk_reports_no_base64
+  CHECK (left(photo_url, 10) <> 'data:image');
+
+ALTER TABLE public.inspection_checklists DROP CONSTRAINT IF EXISTS chk_checklists_no_base64;
+ALTER TABLE public.inspection_checklists
+  ADD CONSTRAINT chk_checklists_no_base64
+  CHECK (photo_url IS NULL OR left(photo_url, 10) <> 'data:image');
+
+ALTER TABLE public.space_bookings DROP CONSTRAINT IF EXISTS chk_bookings_no_base64;
+ALTER TABLE public.space_bookings
+  ADD CONSTRAINT chk_bookings_no_base64
+  CHECK (artwork_url IS NULL OR left(artwork_url, 10) <> 'data:image');
+
+ALTER TABLE public.space_categories DROP CONSTRAINT IF EXISTS chk_categories_no_base64;
+ALTER TABLE public.space_categories
+  ADD CONSTRAINT chk_categories_no_base64
+  CHECK (left(default_photo_url, 10) <> 'data:image');
+
+-- ============================================================================
+-- 4. Strict Row Level Security (RLS) on All Tables (Including New Tables)
 -- ============================================================================
 
 DO $$
@@ -427,7 +991,12 @@ BEGIN
     'pharmacy_inspections',
     'inspection_checklists',
     'field_tasks_reports',
-    'app_users'
+    'app_users',
+    'space_categories',
+    'inspection_templates',
+    'app_settings',
+    'permanent_promoters',
+    'promoter_attendance'
   ]
   LOOP
     EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY;', v_tbl);
@@ -450,7 +1019,12 @@ REVOKE SELECT ON
   public.pharmacy_inspections,
   public.inspection_checklists,
   public.field_tasks_reports,
-  public.app_users
+  public.app_users,
+  public.space_categories,
+  public.inspection_templates,
+  public.app_settings,
+  public.permanent_promoters,
+  public.promoter_attendance
 FROM anon;
 
 GRANT SELECT ON public.branches TO anon;
@@ -463,12 +1037,17 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON
   public.event_promoters,
   public.pharmacy_inspections,
   public.inspection_checklists,
-  public.field_tasks_reports
+  public.field_tasks_reports,
+  public.space_categories,
+  public.inspection_templates,
+  public.app_settings,
+  public.permanent_promoters,
+  public.promoter_attendance
 TO authenticated;
 GRANT SELECT ON public.app_users TO authenticated;
 GRANT ALL ON ALL TABLES IN SCHEMA public TO service_role;
 
--- 3.1 branches
+-- 4.1 branches
 CREATE POLICY branches_public_read ON public.branches
   FOR SELECT TO anon, authenticated USING (true);
 CREATE POLICY branches_staff_insert ON public.branches
@@ -479,7 +1058,7 @@ CREATE POLICY branches_staff_update ON public.branches
 CREATE POLICY branches_staff_delete ON public.branches
   FOR DELETE TO authenticated USING (public.can_manage_branches());
 
--- 3.2 partner_companies
+-- 4.2 partner_companies
 CREATE POLICY companies_staff_read ON public.partner_companies
   FOR SELECT TO authenticated USING (public.is_active_staff());
 CREATE POLICY companies_staff_write ON public.partner_companies
@@ -490,9 +1069,10 @@ CREATE POLICY companies_staff_update ON public.partner_companies
 CREATE POLICY companies_staff_delete ON public.partner_companies
   FOR DELETE TO authenticated USING (public.is_hq_staff());
 
--- 3.3 ad_spaces_inventory
+-- 4.3 ad_spaces_inventory (role-scoped for branch_user)
 CREATE POLICY slots_staff_read ON public.ad_spaces_inventory
-  FOR SELECT TO authenticated USING (public.is_active_staff());
+  FOR SELECT TO authenticated
+  USING (public.is_hq_staff() OR (public.my_app_role() = 'branch_user' AND branch_id = public.my_branch_id()));
 CREATE POLICY slots_staff_write ON public.ad_spaces_inventory
   FOR INSERT TO authenticated WITH CHECK (public.can_write_bookings() OR public.can_manage_branches());
 CREATE POLICY slots_staff_update ON public.ad_spaces_inventory
@@ -501,9 +1081,10 @@ CREATE POLICY slots_staff_update ON public.ad_spaces_inventory
 CREATE POLICY slots_staff_delete ON public.ad_spaces_inventory
   FOR DELETE TO authenticated USING (public.is_hq_staff());
 
--- 3.4 space_bookings
+-- 4.4 space_bookings (role-scoped for branch_user)
 CREATE POLICY bookings_staff_read ON public.space_bookings
-  FOR SELECT TO authenticated USING (public.is_active_staff());
+  FOR SELECT TO authenticated
+  USING (public.is_hq_staff() OR (public.my_app_role() = 'branch_user' AND branch_id = public.my_branch_id()));
 CREATE POLICY bookings_staff_write ON public.space_bookings
   FOR INSERT TO authenticated WITH CHECK (public.can_write_bookings());
 CREATE POLICY bookings_staff_update ON public.space_bookings
@@ -512,9 +1093,10 @@ CREATE POLICY bookings_staff_update ON public.space_bookings
 CREATE POLICY bookings_staff_delete ON public.space_bookings
   FOR DELETE TO authenticated USING (public.is_hq_staff());
 
--- 3.5 marketing_events
+-- 4.5 marketing_events (role-scoped for branch_user; hidden from company_promoter)
 CREATE POLICY events_staff_read ON public.marketing_events
-  FOR SELECT TO authenticated USING (public.is_active_staff());
+  FOR SELECT TO authenticated
+  USING (public.is_hq_staff() OR (public.my_app_role() = 'branch_user' AND branch_id = public.my_branch_id()));
 CREATE POLICY events_staff_insert ON public.marketing_events
   FOR INSERT TO authenticated WITH CHECK (public.is_hq_staff() OR public.can_write_events());
 CREATE POLICY events_staff_update ON public.marketing_events
@@ -523,9 +1105,16 @@ CREATE POLICY events_staff_update ON public.marketing_events
 CREATE POLICY events_staff_delete ON public.marketing_events
   FOR DELETE TO authenticated USING (public.is_hq_staff());
 
--- 3.6 event_promoters
+-- 4.6 event_promoters
 CREATE POLICY promoters_staff_read ON public.event_promoters
-  FOR SELECT TO authenticated USING (public.is_active_staff());
+  FOR SELECT TO authenticated
+  USING (
+    public.is_hq_staff()
+    OR (
+      public.my_app_role() = 'branch_user'
+      AND EXISTS (SELECT 1 FROM public.marketing_events e WHERE e.id = event_id AND e.branch_id = public.my_branch_id())
+    )
+  );
 CREATE POLICY promoters_staff_insert ON public.event_promoters
   FOR INSERT TO authenticated WITH CHECK (public.can_write_events());
 CREATE POLICY promoters_staff_update ON public.event_promoters
@@ -534,9 +1123,10 @@ CREATE POLICY promoters_staff_update ON public.event_promoters
 CREATE POLICY promoters_staff_delete ON public.event_promoters
   FOR DELETE TO authenticated USING (public.is_hq_staff());
 
--- 3.7 pharmacy_inspections
+-- 4.7 pharmacy_inspections (role-scoped for branch_user)
 CREATE POLICY inspections_staff_read ON public.pharmacy_inspections
-  FOR SELECT TO authenticated USING (public.is_active_staff());
+  FOR SELECT TO authenticated
+  USING (public.is_hq_staff() OR (public.my_app_role() = 'branch_user' AND branch_id = public.my_branch_id()));
 CREATE POLICY inspections_staff_insert ON public.pharmacy_inspections
   FOR INSERT TO authenticated WITH CHECK (public.can_write_inspections());
 CREATE POLICY inspections_staff_update ON public.pharmacy_inspections
@@ -545,9 +1135,16 @@ CREATE POLICY inspections_staff_update ON public.pharmacy_inspections
 CREATE POLICY inspections_staff_delete ON public.pharmacy_inspections
   FOR DELETE TO authenticated USING (public.is_hq_staff());
 
--- 3.8 inspection_checklists
+-- 4.8 inspection_checklists
 CREATE POLICY checklists_staff_read ON public.inspection_checklists
-  FOR SELECT TO authenticated USING (public.is_active_staff());
+  FOR SELECT TO authenticated
+  USING (
+    public.is_hq_staff()
+    OR (
+      public.my_app_role() = 'branch_user'
+      AND EXISTS (SELECT 1 FROM public.pharmacy_inspections i WHERE i.id = inspection_id AND i.branch_id = public.my_branch_id())
+    )
+  );
 CREATE POLICY checklists_staff_insert ON public.inspection_checklists
   FOR INSERT TO authenticated WITH CHECK (public.can_write_inspections());
 CREATE POLICY checklists_staff_update ON public.inspection_checklists
@@ -556,18 +1153,19 @@ CREATE POLICY checklists_staff_update ON public.inspection_checklists
 CREATE POLICY checklists_staff_delete ON public.inspection_checklists
   FOR DELETE TO authenticated USING (public.is_hq_staff() OR public.can_write_inspections());
 
--- 3.9 field_tasks_reports
+-- 4.9 field_tasks_reports
 CREATE POLICY reports_staff_read ON public.field_tasks_reports
-  FOR SELECT TO authenticated USING (public.is_active_staff());
+  FOR SELECT TO authenticated
+  USING (public.is_hq_staff() OR (public.my_app_role() = 'branch_user' AND branch_id = public.my_branch_id()));
 CREATE POLICY reports_staff_insert ON public.field_tasks_reports
   FOR INSERT TO authenticated WITH CHECK (public.is_active_staff());
 CREATE POLICY reports_staff_update ON public.field_tasks_reports
-  FOR UPDATE TO authenticated USING (public.is_active_staff())
-  WITH CHECK (public.is_active_staff());
+  FOR UPDATE TO authenticated USING (public.is_hq_staff())
+  WITH CHECK (public.is_hq_staff());
 CREATE POLICY reports_staff_delete ON public.field_tasks_reports
   FOR DELETE TO authenticated USING (public.is_hq_staff());
 
--- 3.10 app_users (direct writes blocked — all mutations happen strictly via SECURITY DEFINER RPCs)
+-- 4.10 app_users
 CREATE POLICY app_users_read_self_or_admin ON public.app_users
   FOR SELECT TO authenticated
   USING (auth_user_id = auth.uid() OR public.can_manage_users());
@@ -577,6 +1175,92 @@ CREATE POLICY app_users_block_direct_update ON public.app_users
   FOR UPDATE TO authenticated USING (FALSE) WITH CHECK (FALSE);
 CREATE POLICY app_users_block_direct_delete ON public.app_users
   FOR DELETE TO authenticated USING (FALSE);
+
+-- 4.11 space_categories
+CREATE POLICY space_categories_staff_read ON public.space_categories
+  FOR SELECT TO authenticated USING (public.is_active_staff());
+CREATE POLICY space_categories_staff_write ON public.space_categories
+  FOR INSERT TO authenticated WITH CHECK (public.can_write_bookings() OR public.can_manage_branches());
+CREATE POLICY space_categories_staff_update ON public.space_categories
+  FOR UPDATE TO authenticated USING (public.can_write_bookings() OR public.can_manage_branches())
+  WITH CHECK (public.can_write_bookings() OR public.can_manage_branches());
+CREATE POLICY space_categories_staff_delete ON public.space_categories
+  FOR DELETE TO authenticated USING (public.is_hq_staff());
+
+-- 4.12 inspection_templates
+CREATE POLICY inspection_templates_staff_read ON public.inspection_templates
+  FOR SELECT TO authenticated USING (public.is_active_staff());
+CREATE POLICY inspection_templates_staff_write ON public.inspection_templates
+  FOR INSERT TO authenticated WITH CHECK (public.can_write_inspections());
+CREATE POLICY inspection_templates_staff_update ON public.inspection_templates
+  FOR UPDATE TO authenticated USING (public.can_write_inspections())
+  WITH CHECK (public.can_write_inspections());
+CREATE POLICY inspection_templates_staff_delete ON public.inspection_templates
+  FOR DELETE TO authenticated USING (public.can_write_inspections());
+
+-- 4.13 app_settings
+CREATE POLICY app_settings_staff_read ON public.app_settings
+  FOR SELECT TO authenticated USING (public.is_active_staff());
+CREATE POLICY app_settings_staff_write ON public.app_settings
+  FOR INSERT TO authenticated WITH CHECK (public.is_hq_staff() OR public.can_manage_branches() OR public.can_write_bookings());
+CREATE POLICY app_settings_staff_update ON public.app_settings
+  FOR UPDATE TO authenticated USING (public.is_hq_staff() OR public.can_manage_branches() OR public.can_write_bookings())
+  WITH CHECK (public.is_hq_staff() OR public.can_manage_branches() OR public.can_write_bookings());
+CREATE POLICY app_settings_staff_delete ON public.app_settings
+  FOR DELETE TO authenticated USING (public.is_hq_staff());
+
+-- 4.14 permanent_promoters
+CREATE POLICY perm_promoters_staff_read ON public.permanent_promoters
+  FOR SELECT TO authenticated
+  USING (
+    public.is_hq_staff()
+    OR (public.my_app_role() = 'branch_user' AND branch_id = public.my_branch_id())
+    OR (
+      public.my_app_role() = 'company_promoter'
+      AND (public.my_branch_id() IS NULL OR branch_id = public.my_branch_id())
+    )
+  );
+CREATE POLICY perm_promoters_staff_insert ON public.permanent_promoters
+  FOR INSERT TO authenticated WITH CHECK (public.can_write_events());
+CREATE POLICY perm_promoters_staff_update ON public.permanent_promoters
+  FOR UPDATE TO authenticated USING (public.can_write_events())
+  WITH CHECK (public.can_write_events());
+CREATE POLICY perm_promoters_staff_delete ON public.permanent_promoters
+  FOR DELETE TO authenticated USING (public.is_hq_staff());
+
+-- 4.15 promoter_attendance
+CREATE POLICY attendance_staff_read ON public.promoter_attendance
+  FOR SELECT TO authenticated
+  USING (
+    public.is_hq_staff()
+    OR (public.my_app_role() = 'branch_user' AND branch_id = public.my_branch_id())
+    OR auth_user_id = auth.uid()
+    OR user_id = public.my_app_user_id()
+  );
+CREATE POLICY attendance_staff_insert ON public.promoter_attendance
+  FOR INSERT TO authenticated
+  WITH CHECK (
+    public.is_hq_staff()
+    OR public.can_write_events()
+    OR auth_user_id = auth.uid()
+    OR user_id = public.my_app_user_id()
+  );
+CREATE POLICY attendance_staff_update ON public.promoter_attendance
+  FOR UPDATE TO authenticated
+  USING (
+    public.is_hq_staff()
+    OR public.can_write_events()
+    OR auth_user_id = auth.uid()
+    OR user_id = public.my_app_user_id()
+  )
+  WITH CHECK (
+    public.is_hq_staff()
+    OR public.can_write_events()
+    OR auth_user_id = auth.uid()
+    OR user_id = public.my_app_user_id()
+  );
+CREATE POLICY attendance_staff_delete ON public.promoter_attendance
+  FOR DELETE TO authenticated USING (public.is_hq_staff());
 
 -- ============================================================================
 -- 4. Storage Bucket Policies (tay-media)
@@ -1337,7 +2021,7 @@ BEGIN
     e.notes,
     e.created_at
   FROM public.marketing_events e
-  WHERE lower(btrim(COALESCE(public.safe_parse_jsonb(e.notes)->>'requestNumber', ''))) = v_q
+  WHERE lower(btrim(COALESCE(e.request_number, public.safe_parse_jsonb(e.notes)->>'requestNumber', ''))) = v_q
      OR (
        length(v_digits) >= 8
        AND regexp_replace(COALESCE(public.safe_parse_jsonb(e.notes)->>'requesterPhone', ''), '[^0-9]', '', 'g') = v_digits
@@ -1355,7 +2039,7 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 DECLARE
-  v_req_number TEXT := btrim(COALESCE(p_payload->>'requestNumber', ''));
+  v_req_number TEXT;
   v_scope TEXT := btrim(COALESCE(p_payload->>'scope', 'internal_branch'));
   v_company_name TEXT := left(btrim(COALESCE(p_payload->>'companyName', '')), 128);
   v_contact_person TEXT := left(btrim(COALESCE(p_payload->>'contactPerson', 'منسق الفعاليات')), 128);
@@ -1372,7 +2056,7 @@ DECLARE
   v_notes JSONB;
   v_created INT := 0;
   v_fallback_branch_id UUID;
-  v_submitted_date TEXT := COALESCE(NULLIF(p_payload->>'bookingSubmittedDate', ''), to_char(CURRENT_DATE, 'YYYY-MM-DD'));
+  v_submitted_date TEXT := COALESCE(NULLIF(p_payload->>'bookingSubmittedDate', ''), to_char(NOW() AT TIME ZONE 'Africa/Cairo', 'YYYY-MM-DD'));
 BEGIN
   IF v_company_name = '' OR v_contact_phone = '' OR v_title = '' THEN
     RAISE EXCEPTION 'MISSING_REQUIRED_FIELDS';
@@ -1384,9 +2068,10 @@ BEGIN
     RAISE EXCEPTION 'MISSING_BRANCHES';
   END IF;
 
-  IF v_req_number = '' THEN
-    v_req_number := 'TAY-EVT-' || to_char(NOW(), 'YYMMDD') || '-' || substr(replace(gen_random_uuid()::text, '-', ''), 1, 5);
-  END IF;
+  -- توليد رقم الطلب المرجعي من Sequence في PostgreSQL لضمان التفرد التام
+  v_req_number := (CASE WHEN v_scope = 'internal_branch' THEN 'TAY-IN-' ELSE 'TAY-OUT-' END)
+    || to_char(NOW() AT TIME ZONE 'Africa/Cairo', 'YYMMDD')
+    || '-' || lpad(nextval('public.seq_event_request_no')::text, 5, '0');
 
   -- Resolve or create partner company without overwriting existing records
   SELECT id INTO v_company_id
@@ -1476,6 +2161,7 @@ BEGIN
       target_sales_revenue,
       actual_sales_revenue,
       status,
+      request_number,
       notes
     ) VALUES (
       gen_random_uuid(),
@@ -1489,6 +2175,7 @@ BEGIN
       GREATEST(0, COALESCE((p_payload->>'targetSalesRevenue')::numeric, 0)),
       0,
       'scheduled',
+      v_req_number,
       v_notes::text
     );
 
@@ -1510,13 +2197,13 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 DECLARE
-  v_req_number TEXT := btrim(COALESCE(p_payload->>'requestNumber', ''));
+  v_req_number TEXT;
   v_company_name TEXT := left(btrim(COALESCE(p_payload->>'companyName', '')), 128);
   v_brand_cat TEXT := left(btrim(COALESCE(p_payload->>'brandCategory', 'مستحضرات تجميل وعناية')), 64);
   v_contact_person TEXT := left(btrim(COALESCE(p_payload->>'contactPerson', 'مسؤول التعاقدات')), 128);
   v_phone TEXT := left(btrim(COALESCE(p_payload->>'phone', '')), 32);
   v_emails TEXT;
-  v_start DATE := COALESCE(NULLIF(p_payload->>'startDate', '')::date, CURRENT_DATE);
+  v_start DATE := COALESCE(NULLIF(p_payload->>'startDate', '')::date, (NOW() AT TIME ZONE 'Africa/Cairo')::date);
   v_end DATE := GREATEST(v_start, COALESCE(NULLIF(p_payload->>'endDate', '')::date, v_start));
   v_artwork TEXT := NULLIF(btrim(COALESCE(p_payload->>'artworkUrl', '')), '');
   v_notes TEXT := btrim(COALESCE(p_payload->>'notes', ''));
@@ -1538,9 +2225,13 @@ BEGIN
     RAISE EXCEPTION 'MISSING_ITEMS';
   END IF;
 
-  IF v_req_number = '' THEN
-    v_req_number := 'REQ-' || to_char(NOW(), 'YYMMDD') || '-' || substr(replace(gen_random_uuid()::text, '-', ''), 1, 5);
+  -- عدم حفظ أي صور Base64 في قاعدة البيانات إطلاقاً
+  IF v_artwork LIKE 'data:image%' THEN
+    v_artwork := NULL;
   END IF;
+
+  -- توليد رقم طلب البوابة من Sequence في PostgreSQL
+  v_req_number := 'REQ-' || to_char(NOW() AT TIME ZONE 'Africa/Cairo', 'YYMMDD') || '-' || lpad(nextval('public.seq_portal_request_no')::text, 5, '0');
 
   SELECT string_agg(val, ', ')
   INTO v_emails
@@ -1585,7 +2276,7 @@ BEGIN
       SELECT id INTO v_space_uuid FROM public.ad_spaces_inventory WHERE id = v_raw_space::uuid LIMIT 1;
     END IF;
 
-    v_contract_num := left(v_req_number || '-' || v_idx::text, 64);
+    v_contract_num := 'TAY-CNT-' || to_char(NOW() AT TIME ZONE 'Africa/Cairo', 'YYYY') || '-' || lpad(nextval('public.seq_contract_no')::text, 5, '0');
 
     INSERT INTO public.space_bookings (
       id,
@@ -1643,6 +2334,7 @@ BEGIN
         target_sales_revenue,
         actual_sales_revenue,
         status,
+        request_number,
         notes
       ) VALUES (
         gen_random_uuid(),
@@ -1658,6 +2350,7 @@ BEGIN
         0,
         0,
         'scheduled',
+        v_req_number,
         v_event_notes::text
       );
     END IF;
@@ -1768,6 +2461,7 @@ REVOKE ALL ON FUNCTION
   public.bootstrap_first_admin(TEXT, TEXT, TEXT, TEXT),
   public.resolve_login_email(TEXT),
   public.get_my_app_user_profile(),
+  public.next_sequence_code(TEXT),
   public.admin_upsert_app_user(UUID, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, BOOLEAN, UUID, TEXT, TEXT, TEXT, TEXT, JSONB, TEXT),
   public.admin_toggle_app_user_active(UUID),
   public.admin_delete_app_user(UUID),
@@ -1794,6 +2488,7 @@ TO anon, authenticated;
 -- Authenticated Staff & Admin RPCs
 GRANT EXECUTE ON FUNCTION
   public.get_my_app_user_profile(),
+  public.next_sequence_code(TEXT),
   public.admin_upsert_app_user(UUID, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, BOOLEAN, UUID, TEXT, TEXT, TEXT, TEXT, JSONB, TEXT),
   public.admin_toggle_app_user_active(UUID),
   public.admin_delete_app_user(UUID),

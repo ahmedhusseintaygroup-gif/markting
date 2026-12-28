@@ -1,5 +1,6 @@
 import React, { useState, useMemo } from 'react';
 import { useApp } from '../context/AppContext';
+import { todayInCairo, addDaysInCairo, diffDaysYmd } from '../lib/dateUtils';
 import {
   MarketingEvent,
   EventPromoter,
@@ -116,7 +117,9 @@ export const EventsView: React.FC = () => {
     supabaseStatus,
     eventsRealtimeStatus,
     eventsActionAlert,
-    clearEventsActionAlert
+    clearEventsActionAlert,
+    slicePagination,
+    loadMoreSlice
   } = useApp();
 
   const isBranchUser = currentUser?.role === 'branch_user';
@@ -745,23 +748,15 @@ export const EventsView: React.FC = () => {
   // تغيير سنة الحجز داخل نموذج الإيفينت بضغطة واحدة مع ضبط قاعدة يوم 22 تلقائياً
   const applyEventFormYear = (targetYear: number) => {
     const sParts = (formStartDate || `${targetYear}-01-10`).split('-');
-    const eParts = (formEndDate || `${targetYear}-01-16`).split('-');
     const sMonth = sParts[1] || '01';
     const sDay = sParts[2] || '10';
     const nextStart = `${targetYear}-${sMonth}-${sDay}`;
 
-    const oldS = new Date(formStartDate);
-    const oldE = new Date(formEndDate);
     const diffDays =
-      !isNaN(oldS.getTime()) && !isNaN(oldE.getTime()) && oldE >= oldS
-        ? Math.max(0, Math.round((oldE.getTime() - oldS.getTime()) / (1000 * 60 * 60 * 24)))
+      formStartDate && formEndDate && formEndDate >= formStartDate
+        ? Math.max(0, diffDaysYmd(formStartDate, formEndDate))
         : 6;
-    const nextStartObj = new Date(nextStart);
-    const nextEndObj = new Date(nextStartObj);
-    nextEndObj.setDate(nextEndObj.getDate() + diffDays);
-    const nextEnd = !isNaN(nextEndObj.getTime())
-      ? nextEndObj.toISOString().split('T')[0]
-      : `${targetYear}-${eParts[1] || sMonth}-${eParts[2] || '16'}`;
+    const nextEnd = addDaysInCairo(nextStart, diffDays);
 
     const monthNum = parseInt(sMonth, 10) || 1;
     const prevMonth = monthNum === 1 ? 12 : monthNum - 1;
@@ -994,7 +989,7 @@ export const EventsView: React.FC = () => {
         ]
       : [];
 
-    const safeStartDate = formStartDate || new Date().toISOString().split('T')[0];
+    const safeStartDate = formStartDate || todayInCairo();
     const safeEndDate = formEndDate && formEndDate >= safeStartDate ? formEndDate : safeStartDate;
     const derivedMonth = Number(safeStartDate.split('-')[1]) || 10;
     const ruleCheck = checkDay22RuleStatus(formBookingDate, safeStartDate);
@@ -1169,7 +1164,7 @@ export const EventsView: React.FC = () => {
       shiftHours: pp.shiftHours,
       monthlyTargetSales: pp.monthlyTargetSales,
       status: 'active',
-      lastAnnualUpdate: new Date().toISOString().split('T')[0],
+      lastAnnualUpdate: todayInCairo(),
       notes: pp.notes || `مُرحّل من جدول سنة ${pp.year}`,
       monthlyEvaluations: buildDefaultMonthlyEvaluations(
         targetYear,
@@ -1213,7 +1208,7 @@ export const EventsView: React.FC = () => {
         shiftHours: pp.shiftHours,
         monthlyTargetSales: pp.monthlyTargetSales,
         status: 'active',
-        lastAnnualUpdate: new Date().toISOString().split('T')[0],
+        lastAnnualUpdate: todayInCairo(),
         notes: pp.notes || `مُرحّل من جدول سنة ${sourceYear}`,
         monthlyEvaluations: buildDefaultMonthlyEvaluations(
           targetYear,
@@ -1326,7 +1321,7 @@ export const EventsView: React.FC = () => {
         shiftHours: ppShiftHours,
         monthlyTargetSales: Number(ppMonthlyTarget),
         status: 'active',
-        lastAnnualUpdate: new Date().toISOString().split('T')[0],
+        lastAnnualUpdate: todayInCairo(),
         notes: ppNotes,
         monthlyEvaluations: evaluations
       });
@@ -1993,41 +1988,7 @@ export const EventsView: React.FC = () => {
           </p>
         </div>
 
-        {canManageEvents ? (
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              onClick={() => setIsShareLinkModalOpen(true)}
-              className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-extrabold text-white bg-gradient-to-l from-orange-700 to-amber-600 hover:from-orange-800 hover:to-amber-700 rounded-lg transition-all shadow-sm"
-            >
-              <Link2 className="w-4 h-4" />
-              <span>لينك يرسل خارجي لحجز الإيفينتات (Indoor & Outdoor)</span>
-            </button>
-
-            <button
-              onClick={() => openAddPermanentModal()}
-              className="flex items-center gap-1.5 px-3 py-2 text-xs font-bold text-blue-800 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors"
-            >
-              <UserCheck className="w-4 h-4" />
-              <span>تحديث الجدول السنوي (إضافة بروموتر دائم)</span>
-            </button>
-
-            <button
-              onClick={() => openAddEventModal('internal_branch')}
-              className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg transition-colors shadow-xs"
-            >
-              <Plus className="w-4 h-4" />
-              <span>حجز إيفينت Indoor ({selectedYear})</span>
-            </button>
-
-            <button
-              onClick={() => openAddEventModal('outdoor_campaign')}
-              className="flex items-center gap-1.5 px-3 py-2 text-xs font-bold text-purple-800 bg-purple-50 hover:bg-purple-100 border border-purple-200 rounded-lg transition-colors"
-            >
-              <Tent className="w-4 h-4" />
-              <span>إضافة قافلة خارجية ({selectedYear})</span>
-            </button>
-          </div>
-        ) : (
+        {!canManageEvents && (
           <div className="bg-emerald-50 border border-emerald-200 text-emerald-900 px-3.5 py-2 rounded-xl text-xs font-bold">
             {isBranchUser
               ? `عرض الإيفينتات والبروموترز الخاصة بـ ${currentUser?.branchName || 'الفرع'} فقط`
@@ -2599,25 +2560,6 @@ export const EventsView: React.FC = () => {
       {/* ===================================================================== */}
       {activeSection === 'company_approvals' && (
         <div className="space-y-5">
-          <div className="bg-gradient-to-r from-[#2b1205] via-[#4a1d08] to-slate-900 text-white rounded-xl p-5 shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-4">
-            <div className="space-y-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="bg-amber-500/20 text-amber-300 border border-amber-400/30 text-[11px] font-bold px-2.5 py-0.5 rounded-full">
-                  التجميع باسم الشركة الحاجزة · موافقة أسرع بضغطة واحدة
-                </span>
-                <span className="bg-emerald-500/20 text-emerald-300 border border-emerald-400/30 text-[11px] font-bold px-2.5 py-0.5 rounded-full">
-                  داخلي Indoor + خارجي Outdoor
-                </span>
-              </div>
-              <h3 className="text-base font-extrabold text-white mt-1">
-                تجميع كافة الإيفينتات والطلبات باسم الشركة الحاجزة للاعتماد والموافقة السريعة
-              </h3>
-              <p className="text-xs text-orange-100/90 max-w-3xl leading-relaxed">
-                يتم تجميع جميع فعاليات كل شركة (داخل الفروع وخارجها) في بطاقة واحدة مرتبة حسب الطلبات التي تنتظر الموافقة أولاً، لتتمكن من تنفيذ <strong>الموافقة المبدئية أو الاعتماد النهائي أو إرسال رد موحد للشركة بالكامل</strong> بضغطة واحدة أو اعتماد كل فرع منفرداً.
-              </p>
-            </div>
-          </div>
-
           <CompanyEventsGroupedPanel
             events={events}
             allEvents={rawEvents}
@@ -4245,6 +4187,18 @@ export const EventsView: React.FC = () => {
                 })
               )}
               </div>
+              {slicePagination.permanentPromoters?.hasMore && (
+                <div className="flex justify-center pt-2">
+                  <button
+                    type="button"
+                    disabled={slicePagination.permanentPromoters.loading}
+                    onClick={() => loadMoreSlice('permanentPromoters')}
+                    className="px-5 py-2 rounded-lg bg-white border border-slate-300 hover:bg-slate-50 disabled:opacity-50 text-xs font-bold text-slate-700 shadow-2xs cursor-pointer"
+                  >
+                    {slicePagination.permanentPromoters.loading ? 'جاري التحميل...' : 'تحميل المزيد من البروموترز الدائمين'}
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -4646,6 +4600,18 @@ export const EventsView: React.FC = () => {
             })
           )}
           </div>
+          )}
+          {slicePagination.events?.hasMore && (
+            <div className="flex justify-center pt-2">
+              <button
+                type="button"
+                disabled={slicePagination.events.loading}
+                onClick={() => loadMoreSlice('events')}
+                className="px-5 py-2 rounded-lg bg-white border border-slate-300 hover:bg-slate-50 disabled:opacity-50 text-xs font-bold text-slate-700 shadow-2xs cursor-pointer"
+              >
+                {slicePagination.events.loading ? 'جاري التحميل...' : 'تحميل المزيد من الفعاليات'}
+              </button>
+            </div>
           )}
         </div>
       )}
@@ -5101,6 +5067,18 @@ export const EventsView: React.FC = () => {
             })
           )}
           </div>
+          )}
+          {slicePagination.events?.hasMore && (
+            <div className="flex justify-center pt-2">
+              <button
+                type="button"
+                disabled={slicePagination.events.loading}
+                onClick={() => loadMoreSlice('events')}
+                className="px-5 py-2 rounded-lg bg-white border border-slate-300 hover:bg-slate-50 disabled:opacity-50 text-xs font-bold text-slate-700 shadow-2xs cursor-pointer"
+              >
+                {slicePagination.events.loading ? 'جاري التحميل...' : 'تحميل المزيد من الفعاليات'}
+              </button>
+            </div>
           )}
         </div>
       )}

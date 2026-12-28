@@ -13,15 +13,20 @@ import {
   SystemUser,
   PromoterAttendanceEntry
 } from '../types';
+import { todayInCairo, toCairoDateString } from './dateUtils';
+import {
+  sanitizeMediaUrlForDb,
+  sanitizeMediaListForDb,
+  enqueueOfflineMedia,
+  listQueuedOfflineMedia,
+  removeQueuedOfflineMedia,
+  notifyOfflineMediaFlushed
+} from './offlineMediaQueue';
 
 export const SUPABASE_PROJECT_REF = 'rpispqlijsfroruxidsd';
 export const DEFAULT_SUPABASE_URL = `https://${SUPABASE_PROJECT_REF}.supabase.co`;
 export const DEFAULT_SUPABASE_ANON_KEY = 'sb_publishable_GwTZsHHpGLdI2bzmYBjQvQ_jQbQHH-R';
 export const STORAGE_BUCKET = 'tay-media';
-
-const SLOT_META_MARKER = '__SLOT_META__';
-const APP_STATE_META_MARKER = '__APP_STATE_META__';
-const APP_STATE_META_UUID = 'aaaaaaaa-aaaa-4aaa-8aaa-000000000001';
 
 /**
  * تطهير واستخراج رابط HTTP/HTTPS صالح لـ Supabase REST API
@@ -393,94 +398,206 @@ export const resolveBranchUuid = (
 };
 
 /**
- * ضغط الصورة في المتصفح لتحسين سرعة الرفع والأداء وتحويلها إلى JPEG متوافق مع سلة التخزين
+ * ضغط الصورة في المتصفح وتحويلها إلى JPEG Blob مضغوط للرفع دون أي تخزين Base64
  */
-export const compressImageFile = (file: File, maxWidth = 1400, quality = 0.85): Promise<{ blob: Blob; dataUrl: string }> => {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = (ev) => {
-      const dataUrl = ev.target?.result as string;
-      const img = new Image();
-      img.onload = () => {
-        try {
-          const canvas = document.createElement('canvas');
-          let width = img.width || 800;
-          let height = img.height || 600;
-          if (width > maxWidth) {
-            height = Math.round((height * maxWidth) / width);
-            width = maxWidth;
-          }
-          canvas.width = width;
-          canvas.height = height;
-          const ctx = canvas.getContext('2d');
-          if (!ctx) {
-            resolve({ blob: file, dataUrl });
-            return;
-          }
-          // خلفية بيضاء للصور الشفافة PNG قبل تحويلها إلى JPEG
-          ctx.fillStyle = '#FFFFFF';
-          ctx.fillRect(0, 0, width, height);
-          ctx.drawImage(img, 0, 0, width, height);
-          const compressedDataUrl = canvas.toDataURL('image/jpeg', quality);
-          canvas.toBlob(
-            (blob) => {
-              resolve({
-                blob: blob || file,
-                dataUrl: compressedDataUrl || dataUrl
-              });
-            },
-            'image/jpeg',
-            quality
-          );
-        } catch {
-          resolve({ blob: file, dataUrl });
+export const compressImageFile = (file: File, maxWidth = 1400, quality = 0.85): Promise<{ blob: Blob }> => {
+  return new Promise((resolve) => {
+    const objectUrl = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const canvas = document.createElement('canvas');
+        let width = img.width || 800;
+        let height = img.height || 600;
+        if (width > maxWidth) {
+          height = Math.round((height * maxWidth) / width);
+          width = maxWidth;
         }
-      };
-      img.onerror = () => resolve({ blob: file, dataUrl });
-      img.src = dataUrl;
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          URL.revokeObjectURL(objectUrl);
+          resolve({ blob: file });
+          return;
+        }
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, width, height);
+        ctx.drawImage(img, 0, 0, width, height);
+        canvas.toBlob(
+          (blob) => {
+            URL.revokeObjectURL(objectUrl);
+            resolve({ blob: blob || file });
+          },
+          'image/jpeg',
+          quality
+        );
+      } catch {
+        URL.revokeObjectURL(objectUrl);
+        resolve({ blob: file });
+      }
     };
-    reader.onerror = (err) => reject(err);
-    reader.readAsDataURL(file);
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      resolve({ blob: file });
+    };
+    img.src = objectUrl;
   });
+};
+
+const uploadBlobToStorageBucket = async (
+  blob: Blob,
+  folder: 'slots' | 'reports' | 'inspections' | 'artworks' | 'general' = 'general'
+): Promise<string | null> => {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return null;
+  }
+  const client = getSupabaseClient();
+  if (!client) return null;
+  try {
+    const safeName = `${folder}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.jpg`;
+    const { error: upErr } = await client.storage
+      .from(STORAGE_BUCKET)
+      .upload(safeName, blob, { contentType: 'image/jpeg', upsert: true });
+    if (upErr) return null;
+    return `${DEFAULT_SUPABASE_URL}/storage/v1/object/public/${STORAGE_BUCKET}/${safeName}`;
+  } catch {
+    return null;
+  }
 };
 
 /**
  * رفع صورة مباشرة إلى Supabase Storage (سلة tay-media) وإرجاع الرابط العام المباشر،
- * مع توفير DataURL مضغوط كبديل فوري في حال انقطاع الشبكة
+ * وفي حال فشل الرفع أو انقطاع الإنترنت يتم حفظها في IndexedDB وإرجاع pending://<id> دون تخزين Base64 مطلقاً
  */
 export const uploadImageToSupabase = async (
   file: File,
   folder: 'slots' | 'reports' | 'inspections' | 'artworks' | 'general' = 'general'
-): Promise<{ url: string; isCloudStorage: boolean; error?: string }> => {
+): Promise<{ url: string; isCloudStorage: boolean; isPendingOffline?: boolean; error?: string }> => {
   try {
-    const { blob, dataUrl } = await compressImageFile(file);
-    const ext = 'jpg';
-    const safeName = `${folder}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
-
-    // الرفع المباشر باستخدام عميل Supabase الموحد وصلاحيات الجلسة المعتمدة أو مسار artworks للزوار
-    const client = getSupabaseClient();
-    if (client) {
-      const { error: upErr } = await client.storage
-        .from(STORAGE_BUCKET)
-        .upload(safeName, blob, { contentType: 'image/jpeg', upsert: true });
-
-      if (!upErr) {
-        const publicUrl = `${DEFAULT_SUPABASE_URL}/storage/v1/object/public/${STORAGE_BUCKET}/${safeName}`;
-        return { url: publicUrl, isCloudStorage: true };
-      }
+    const { blob } = await compressImageFile(file);
+    const cloudUrl = await uploadBlobToStorageBucket(blob, folder);
+    if (cloudUrl) {
+      return { url: cloudUrl, isCloudStorage: true };
     }
 
-    // في حال تعذر الرفع السحابي، نعيد الصورة المضغوطة (DataURL) كاحتياطي محلي
-    return { url: dataUrl, isCloudStorage: false };
+    const { pendingRef } = await enqueueOfflineMedia(
+      blob,
+      folder,
+      file.name || `photo-${Date.now()}.jpg`
+    );
+    return {
+      url: pendingRef,
+      isCloudStorage: false,
+      isPendingOffline: true,
+      error: 'تم حفظ الصورة محلياً مؤقتاً وسيتم رفعها تلقائياً فور عودة الإنترنت.'
+    };
   } catch (err: any) {
-    return new Promise((resolve) => {
-      const reader = new FileReader();
-      reader.onloadend = () => {
-        resolve({ url: reader.result as string, isCloudStorage: false, error: toFriendlyUserError(err, 'تعذر رفع الصورة حالياً. يرجى المحاولة مرة أخرى.') });
-      };
-      reader.readAsDataURL(file);
-    });
+    const { pendingRef } = await enqueueOfflineMedia(
+      file,
+      folder,
+      file.name || `photo-${Date.now()}.jpg`
+    );
+    return {
+      url: pendingRef,
+      isCloudStorage: false,
+      isPendingOffline: true,
+      error: toFriendlyUserError(err, 'تم حفظ الصورة محلياً مؤقتاً وسيتم رفعها تلقائياً فور عودة الإنترنت.')
+    };
   }
+};
+
+/**
+ * رفع صورة معدلة من محرر الصور (Blob) دون المرور بـ Base64
+ */
+export const uploadCanvasBlobToSupabase = async (
+  blob: Blob,
+  folder: 'slots' | 'reports' | 'inspections' | 'artworks' | 'general' = 'general'
+): Promise<{ url: string; isCloudStorage: boolean; isPendingOffline?: boolean }> => {
+  const cloudUrl = await uploadBlobToStorageBucket(blob, folder);
+  if (cloudUrl) {
+    return { url: cloudUrl, isCloudStorage: true };
+  }
+  const { pendingRef } = await enqueueOfflineMedia(blob, folder, `edited-${Date.now()}.jpg`);
+  return { url: pendingRef, isCloudStorage: false, isPendingOffline: true };
+};
+
+let offlineFlushInFlight: Promise<{ uploaded: number; remaining: number }> | null = null;
+
+/**
+ * تفريغ طابور الصور المحفوظة في IndexedDB ورفعها إلى Supabase Storage وتحديث السجلات المرتبطة بها تلقائياً
+ */
+export const flushOfflineMediaQueueToSupabase = async (): Promise<{ uploaded: number; remaining: number }> => {
+  if (offlineFlushInFlight) return offlineFlushInFlight;
+
+  offlineFlushInFlight = (async () => {
+    const client = getSupabaseClient();
+    if (!client || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
+      const queued = await listQueuedOfflineMedia();
+      return { uploaded: 0, remaining: queued.length };
+    }
+
+    const queued = await listQueuedOfflineMedia();
+    if (queued.length === 0) {
+      return { uploaded: 0, remaining: 0 };
+    }
+
+    let uploaded = 0;
+    for (const item of queued) {
+      const cloudUrl = await uploadBlobToStorageBucket(item.blob, item.folder);
+      if (!cloudUrl) {
+        continue;
+      }
+
+      const pendingRef = `pending://${item.id}`;
+      try {
+        await Promise.all([
+          client.from('ad_spaces_inventory').update({ photo_url: cloudUrl }).eq('photo_url', pendingRef),
+          client.from('ad_spaces_inventory').update({ assigned_artwork_url: cloudUrl }).eq('assigned_artwork_url', pendingRef),
+          client.from('field_tasks_reports').update({ photo_url: cloudUrl }).eq('photo_url', pendingRef),
+          client.from('inspection_checklists').update({ photo_url: cloudUrl }).eq('photo_url', pendingRef),
+          client.from('space_categories').update({ default_photo_url: cloudUrl }).eq('default_photo_url', pendingRef),
+          client.from('space_bookings').update({ artwork_url: cloudUrl }).eq('artwork_url', pendingRef)
+        ]);
+
+        // تحديث مصفوفات photos (JSONB) التي تحتوي على pendingRef
+        const { data: slotWithGallery } = await client
+          .from('ad_spaces_inventory')
+          .select('id, photos')
+          .contains('photos', [pendingRef]);
+        for (const sRow of slotWithGallery || []) {
+          if (Array.isArray(sRow.photos)) {
+            const nextPhotos = sRow.photos.map((u: string) => (u === pendingRef ? cloudUrl : u));
+            await client.from('ad_spaces_inventory').update({ photos: nextPhotos }).eq('id', sRow.id);
+          }
+        }
+
+        const { data: catWithGallery } = await client
+          .from('space_categories')
+          .select('id, photos')
+          .contains('photos', [pendingRef]);
+        for (const cRow of catWithGallery || []) {
+          if (Array.isArray(cRow.photos)) {
+            const nextPhotos = cRow.photos.map((u: string) => (u === pendingRef ? cloudUrl : u));
+            await client.from('space_categories').update({ photos: nextPhotos }).eq('id', cRow.id);
+          }
+        }
+      } catch (err) {
+        console.warn('[OfflineMediaQueue] DB patch error after upload:', err);
+      }
+
+      notifyOfflineMediaFlushed(pendingRef, cloudUrl);
+      await removeQueuedOfflineMedia(item.id);
+      uploaded += 1;
+    }
+
+    const left = await listQueuedOfflineMedia();
+    return { uploaded, remaining: left.length };
+  })().finally(() => {
+    offlineFlushInFlight = null;
+  });
+
+  return offlineFlushInFlight;
 };
 
 // تحويل سجل قاعدة البيانات إلى واجهة الفرع Branch في التطبيق
@@ -500,14 +617,15 @@ export const mapRowToBranch = (row: any): Branch => {
     .replace(/\s*\[EMAILS:[^\]]+\]/g, '')
     .replace(/\s*\[SPACES:[^\]]+\]/g, '')
     .trim();
-  const resolvedClassTier = (classTagMatch && classTagMatch[1])
-    ? classTagMatch[1].trim()
-    : (row.class_tier || 'Class A');
+
+  const resolvedClassTier =
+    (row.class_tier && String(row.class_tier).trim()) ||
+    (classTagMatch && classTagMatch[1] ? classTagMatch[1].trim() : 'Class A');
 
   let parsedBranchEmail = row.branch_email || '';
   let parsedOwnerEmail = row.owner_email || '';
   let parsedEdaManagerEmail = row.eda_manager_email || '';
-  if (emailsTagMatch && emailsTagMatch[1]) {
+  if (!parsedBranchEmail && !parsedOwnerEmail && !parsedEdaManagerEmail && emailsTagMatch && emailsTagMatch[1]) {
     const parts = emailsTagMatch[1].split('|').map((s: string) => {
       try {
         return decodeURIComponent(s);
@@ -520,7 +638,8 @@ export const mapRowToBranch = (row: any): Branch => {
     if (parts[2] !== undefined) parsedEdaManagerEmail = parts[2];
   }
 
-  let parsedCategoryCounts: Record<string, number> | undefined = row.category_counts || row.categoryCounts;
+  let parsedCategoryCounts: Record<string, number> | undefined =
+    row.category_counts && typeof row.category_counts === 'object' ? row.category_counts : row.categoryCounts;
   if (!parsedCategoryCounts && spacesTagMatch && spacesTagMatch[1]) {
     try {
       const decoded = JSON.parse(decodeURIComponent(spacesTagMatch[1]));
@@ -561,36 +680,14 @@ export const mapRowToBranch = (row: any): Branch => {
   };
 };
 
-// تحويل كائن الفرع إلى سجل موحد مناسب لجدول branches في Supabase
+// تحويل كائن الفرع إلى سجل موحد مناسب لجدول branches في Supabase (أعمدة حقيقية نظيفة)
 export const mapBranchToRow = (branch: Partial<Branch>, isPartial = false): Record<string, any> => {
-  const rawTier = branch.classTier !== undefined ? String(branch.classTier).trim() : undefined;
-  const isStandardTier = rawTier ? ['Class A', 'Class B', 'Class C'].includes(rawTier) : true;
-  const dbClassTier = rawTier
-    ? (isStandardTier
-        ? rawTier
-        : (rawTier.includes('B') ? 'Class B' : rawTier.includes('C') ? 'Class C' : 'Class A'))
-    : 'Class A';
-
   const cleanAddress = String(branch.address || '')
     .replace(/\s*\[CLASS:[^\]]+\]/g, '')
     .replace(/\s*\[EMAILS:[^\]]+\]/g, '')
     .replace(/\s*\[SPACES:[^\]]+\]/g, '')
     .trim();
   const baseLocation = cleanAddress || branch.locationUrl || branch.name || 'العنوان الرئيسي';
-
-  const bEmail = (branch.branchEmail || '').trim();
-  const oEmail = (branch.ownerEmail || '').trim();
-  const eEmail = (branch.edaManagerEmail || '').trim();
-  const hasEmails = Boolean(bEmail || oEmail || eEmail);
-  const emailsTag = hasEmails
-    ? `[EMAILS:${encodeURIComponent(bEmail)}|${encodeURIComponent(oEmail)}|${encodeURIComponent(eEmail)}]`
-    : '';
-  const classTag = rawTier && !isStandardTier ? `[CLASS:${rawTier}]` : '';
-  const spacesTag =
-    branch.categoryCounts && Object.keys(branch.categoryCounts).length > 0
-      ? `[SPACES:${encodeURIComponent(JSON.stringify(branch.categoryCounts))}]`
-      : '';
-  const locationWithClassTag = [baseLocation, classTag, emailsTag, spacesTag].filter(Boolean).join(' ').trim();
 
   const footfall = branch.footfallRating !== undefined
     ? Math.min(5, Math.max(1, Number(branch.footfallRating) || 3))
@@ -612,22 +709,15 @@ export const mapBranchToRow = (branch: Partial<Branch>, isPartial = false): Reco
     if (branch.district !== undefined) partialRow.district = branch.district;
     if (branch.address !== undefined) {
       partialRow.address = cleanAddress;
-      partialRow.location = locationWithClassTag;
+      partialRow.location = baseLocation;
     }
     if (branch.classTier !== undefined) {
-      partialRow.class_tier = dbClassTier;
-      if (cleanAddress || branch.name) {
-        partialRow.location = locationWithClassTag;
-      }
+      partialRow.class_tier = String(branch.classTier).trim().slice(0, 32) || 'Class A';
     }
-    if (
-      branch.branchEmail !== undefined ||
-      branch.ownerEmail !== undefined ||
-      branch.edaManagerEmail !== undefined ||
-      branch.categoryCounts !== undefined
-    ) {
-      partialRow.location = locationWithClassTag;
-    }
+    if (branch.branchEmail !== undefined) partialRow.branch_email = (branch.branchEmail || '').trim().slice(0, 256) || null;
+    if (branch.ownerEmail !== undefined) partialRow.owner_email = (branch.ownerEmail || '').trim().slice(0, 256) || null;
+    if (branch.edaManagerEmail !== undefined) partialRow.eda_manager_email = (branch.edaManagerEmail || '').trim().slice(0, 256) || null;
+    if (branch.categoryCounts !== undefined) partialRow.category_counts = branch.categoryCounts || {};
     if (branch.facadeType !== undefined) partialRow.facade_type = branch.facadeType;
     if (branch.totalShelves !== undefined) partialRow.total_shelves = Number(branch.totalShelves) || 0;
     if (branch.digitalScreens !== undefined) partialRow.digital_screens = Number(branch.digitalScreens) || 0;
@@ -653,8 +743,12 @@ export const mapBranchToRow = (branch: Partial<Branch>, isPartial = false): Reco
     governorate: branch.governorate || 'القاهرة',
     district: branch.district || branch.governorate || 'المنطقة الرئيسية',
     address: cleanAddress || 'العنوان الرئيسي',
-    location: locationWithClassTag,
-    class_tier: dbClassTier,
+    location: baseLocation,
+    class_tier: (branch.classTier && String(branch.classTier).trim().slice(0, 32)) || 'Class A',
+    branch_email: (branch.branchEmail || '').trim().slice(0, 256) || null,
+    owner_email: (branch.ownerEmail || '').trim().slice(0, 256) || null,
+    eda_manager_email: (branch.edaManagerEmail || '').trim().slice(0, 256) || null,
+    category_counts: branch.categoryCounts || {},
     facade_type: branch.facadeType || 'واجهة زجاجية عريضة',
     total_shelves: branch.totalShelves !== undefined ? Number(branch.totalShelves) : 30,
     digital_screens: branch.digitalScreens !== undefined ? Number(branch.digitalScreens) : 0,
@@ -672,6 +766,7 @@ export const mapBranchToRow = (branch: Partial<Branch>, isPartial = false): Reco
     updated_at: new Date().toISOString()
   };
 };
+
 
 // تطهير رسائل الخطأ لضمان عدم عرض أي تفاصيل تقنية أو أكواد HTML في الواجهة
 const formatCleanSupabaseError = (rawMessage?: string, code?: string): string => {
@@ -848,17 +943,15 @@ export const updateBranchInSupabase = async (
   }
 };
 
-// حذف فرع من Supabase مع معالجة السجلات المرتبطة وتحديث مرجع الميتاداتا والتحقق الفعلي من الحذف
+// حذف فرع من Supabase مع حذف كافة السجلات الفرعية المرتبطة باستخدام عمليات جماعية (.in)
 export const deleteBranchFromSupabase = async (
   id: string,
-  branchCode?: string,
-  fallbackBranchId?: string
+  branchCode?: string
 ): Promise<{ success: boolean; error?: string }> => {
   const client = getSupabaseClient();
   if (!client) return { success: false, error: 'الخدمة غير متاحة حالياً. يرجى المحاولة بعد لحظات.' };
 
   try {
-    // 1. جمع جميع معرفات الفرع المطابقة في Supabase (بالـ id وبالـ code معاً لتجنب التكرار أو اختلاف UUID)
     const matchedIds = new Set<string>();
     if (isValidUuid(id)) {
       const { data } = await client.from('branches').select('id').eq('id', id);
@@ -871,80 +964,38 @@ export const deleteBranchFromSupabase = async (
 
     const idsToDelete = Array.from(matchedIds);
     if (idsToDelete.length === 0) {
-      // الفرع غير موجود أصلاً في السحابة (ربما كان محلياً فقط)
       return { success: true };
     }
 
-    // 2. البحث عن فرع بديل سليم لإعادة ربط سجل الميتاداتا المركزي APP_STATE_META_UUID إن كان مرتبطاً بهذا الفرع
-    let safeFallbackId = fallbackBranchId && isValidUuid(fallbackBranchId) && !matchedIds.has(fallbackBranchId)
-      ? fallbackBranchId
-      : '';
-    if (!safeFallbackId) {
-      const { data: otherBranches } = await client
-        .from('branches')
-        .select('id')
-        .limit(10);
-      const found = (otherBranches || []).find((b: any) => b?.id && !matchedIds.has(b.id));
-      if (found?.id) {
-        safeFallbackId = found.id;
-      }
+    // حذف السجلات الفرعية دفعة واحدة عبر in()
+    const { data: branchEvents } = await client
+      .from('marketing_events')
+      .select('id')
+      .in('branch_id', idsToDelete);
+    const eventIds = (branchEvents || []).map((ev: any) => ev.id).filter(Boolean);
+    if (eventIds.length > 0) {
+      await client.from('event_promoters').delete().in('event_id', eventIds);
     }
 
-    // 3. إعادة ربط الميتاداتا وحذف كافة السجلات الفرعية المرتبطة حتى لا يرفض الحذف بسبب ارتباط خارجي
-    for (const targetUuid of idsToDelete) {
-      const { data: metaRow } = await client
-        .from('field_tasks_reports')
-        .select('id, branch_id')
-        .eq('id', APP_STATE_META_UUID)
-        .maybeSingle();
-
-      if (metaRow && metaRow.branch_id === targetUuid) {
-        if (safeFallbackId) {
-          const { error: metaErr } = await client
-            .from('field_tasks_reports')
-            .update({ branch_id: safeFallbackId })
-            .eq('id', APP_STATE_META_UUID);
-          if (metaErr) {
-            return { success: false, error: formatSupabaseWriteError(metaErr, 'تعذر حذف الفرع حالياً. يرجى المحاولة مرة أخرى.') };
-          }
-        } else {
-          await client.from('field_tasks_reports').delete().eq('id', APP_STATE_META_UUID);
-        }
-      }
-
-      // حذف البروموترات التابعة لفعاليات هذا الفرع
-      const { data: branchEvents } = await client
-        .from('marketing_events')
-        .select('id')
-        .eq('branch_id', targetUuid);
-      for (const ev of (branchEvents || [])) {
-        await client.from('event_promoters').delete().eq('event_id', ev.id);
-      }
-      await client.from('marketing_events').delete().eq('branch_id', targetUuid);
-
-      // حذف الحجوزات والمساحات
-      await client.from('space_bookings').delete().eq('branch_id', targetUuid);
-      await client.from('ad_spaces_inventory').delete().eq('branch_id', targetUuid);
-
-      // حذف بنود وتقارير التفتيش الخاصة بالفرع
-      const { data: branchInspections } = await client
-        .from('pharmacy_inspections')
-        .select('id')
-        .eq('branch_id', targetUuid);
-      for (const insp of (branchInspections || [])) {
-        await client.from('inspection_checklists').delete().eq('inspection_id', insp.id);
-      }
-      await client.from('pharmacy_inspections').delete().eq('branch_id', targetUuid);
-
-      // حذف تقارير التوثيق الميداني وميتاداتا المساحات (باستثناء APP_STATE_META_UUID)
-      await client
-        .from('field_tasks_reports')
-        .delete()
-        .eq('branch_id', targetUuid)
-        .neq('id', APP_STATE_META_UUID);
+    const { data: branchInspections } = await client
+      .from('pharmacy_inspections')
+      .select('id')
+      .in('branch_id', idsToDelete);
+    const inspIds = (branchInspections || []).map((i: any) => i.id).filter(Boolean);
+    if (inspIds.length > 0) {
+      await client.from('inspection_checklists').delete().in('inspection_id', inspIds);
     }
 
-    // 4. حذف الفرع نهائياً من جدول branches
+    await Promise.all([
+      client.from('marketing_events').delete().in('branch_id', idsToDelete),
+      client.from('space_bookings').delete().in('branch_id', idsToDelete),
+      client.from('ad_spaces_inventory').delete().in('branch_id', idsToDelete),
+      client.from('pharmacy_inspections').delete().in('branch_id', idsToDelete),
+      client.from('field_tasks_reports').delete().in('branch_id', idsToDelete),
+      client.from('permanent_promoters').delete().in('branch_id', idsToDelete),
+      client.from('promoter_attendance').delete().in('branch_id', idsToDelete)
+    ]);
+
     const { error: deleteErr } = await client
       .from('branches')
       .delete()
@@ -953,7 +1004,6 @@ export const deleteBranchFromSupabase = async (
       return { success: false, error: formatSupabaseWriteError(deleteErr, 'تعذر حذف الفرع حالياً. يرجى المحاولة مرة أخرى.') };
     }
 
-    // 5. التحقق الفعلي من اختفاء الفرع من السحابة
     const { data: stillExists } = await client
       .from('branches')
       .select('id')
@@ -994,9 +1044,35 @@ export const bulkUploadBranchesToSupabase = async (
   }
 };
 
+
 // ============================================================================
-// مزامنة كافة جداول المنظومة (الشركات، المساحات + صورها، العقود، الفعاليات، التفتيش، التقارير)
+// أدوات التجميع والعمليات الجماعية (Bulk Upserts) لتقليل طلبات الشبكة
 // ============================================================================
+
+const chunkArray = <T,>(items: T[], size = 200): T[][] => {
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+};
+
+const toCompanyRow = (company: PartnerCompany) => {
+  const compUuid = toDeterministicUuid(company.id, '1');
+  const combinedEmails =
+    company.approvedEmails && company.approvedEmails.length > 0
+      ? company.approvedEmails.join(', ')
+      : company.email || '';
+  return {
+    id: compUuid,
+    name: String(company.name || 'شركة شريكة').slice(0, 128),
+    brand_category: String(company.brandCategory || 'مستحضرات تجميل وعناية').slice(0, 64),
+    contact_person: String(company.contactPerson || 'مسؤول التعاقدات').slice(0, 128),
+    phone: company.phone ? String(company.phone).slice(0, 32) : null,
+    email: combinedEmails ? String(combinedEmails).slice(0, 128) : null,
+    portal_access_code: `PORTAL-${compUuid.slice(0, 8).toUpperCase()}`
+  };
+};
 
 export const upsertCompanyDetailedToSupabase = async (
   company: PartnerCompany
@@ -1004,20 +1080,7 @@ export const upsertCompanyDetailedToSupabase = async (
   const client = getSupabaseClient();
   if (!client) return { success: false, error: 'الخدمة غير متاحة حالياً. يرجى المحاولة بعد لحظات.' };
   try {
-    const compUuid = toDeterministicUuid(company.id, '1');
-    const combinedEmails =
-      company.approvedEmails && company.approvedEmails.length > 0
-        ? company.approvedEmails.join(', ')
-        : company.email || '';
-    const row = {
-      id: compUuid,
-      name: String(company.name || 'شركة شريكة').slice(0, 128),
-      brand_category: String(company.brandCategory || 'مستحضرات تجميل وعناية').slice(0, 64),
-      contact_person: String(company.contactPerson || 'مسؤول التعاقدات').slice(0, 128),
-      phone: company.phone ? String(company.phone).slice(0, 32) : null,
-      email: combinedEmails ? String(combinedEmails).slice(0, 128) : null,
-      portal_access_code: `PORTAL-${compUuid.slice(0, 8).toUpperCase()}`
-    };
+    const row = toCompanyRow(company);
     const { error } = await client.from('partner_companies').upsert([row], { onConflict: 'id' });
     if (error) {
       return { success: false, error: formatSupabaseWriteError(error, 'تعذر حفظ بيانات الشركة حالياً. يرجى المحاولة مرة أخرى.') };
@@ -1026,6 +1089,18 @@ export const upsertCompanyDetailedToSupabase = async (
   } catch (err: any) {
     return { success: false, error: toFriendlyUserError(err, 'تعذر حفظ بيانات الشركة حالياً. يرجى المحاولة مرة أخرى.') };
   }
+};
+
+export const bulkUpsertCompaniesToSupabase = async (companies: PartnerCompany[]): Promise<number> => {
+  const client = getSupabaseClient();
+  if (!client || companies.length === 0) return 0;
+  let saved = 0;
+  const rows = companies.map(toCompanyRow);
+  for (const batch of chunkArray(rows, 200)) {
+    const { error } = await client.from('partner_companies').upsert(batch, { onConflict: 'id' });
+    if (!error) saved += batch.length;
+  }
+  return saved;
 };
 
 export const upsertCompanyToSupabase = async (company: PartnerCompany): Promise<boolean> => {
@@ -1070,56 +1145,87 @@ export const deleteCompanyFromSupabase = async (companyId: string): Promise<bool
   return res.success;
 };
 
+const toBranchSlotRow = (slot: BranchSpaceSlot, branches: Branch[]) => {
+  const branchUuid = resolveBranchUuid(slot.branchId, branches);
+  if (!branchUuid) return null;
+  const slotUuid = toDeterministicUuid(slot.id, '2');
+  const defaultPhoto = slot.slotType === 'واجهة زجاجية' || slot.slotType === 'شاشة ضوئية' ? 'facade' : 'shelf';
+  const cleanPhoto = sanitizeMediaUrlForDb(slot.photoUrl, defaultPhoto);
+  const cleanPhotos = sanitizeMediaListForDb(slot.photos);
+  const cleanAssignedArt = sanitizeMediaUrlForDb(slot.assignedArtworkUrl, '');
+
+  return {
+    id: slotUuid,
+    branch_id: branchUuid,
+    space_category: String(slot.slotType || 'واجهة زجاجية').slice(0, 64),
+    code_name: String(slot.slotNumberOrName || slot.id).slice(0, 32),
+    slot_name: String(slot.slotNumberOrName || 'مساحة إعلانية').slice(0, 128),
+    dimensions: String(slot.dimensions || '4.0م × 2.5م').slice(0, 64),
+    monthly_base_price: Number(slot.monthlyPrice) || 15000,
+    current_status: slot.status || 'vacant',
+    photo_url: cleanPhoto,
+    photos: cleanPhotos.length > 0 ? cleanPhotos : null,
+    assigned_booking_id: slot.assignedBookingId ? toDeterministicUuid(slot.assignedBookingId, '3') : null,
+    assigned_company_name: slot.assignedCompanyName ? String(slot.assignedCompanyName).slice(0, 128) : null,
+    assigned_contract_number: slot.assignedContractNumber ? String(slot.assignedContractNumber).slice(0, 64) : null,
+    assigned_start_date: slot.assignedStartDate || null,
+    assigned_end_date: slot.assignedEndDate || null,
+    assigned_artwork_url: cleanAssignedArt || null,
+    last_updated: slot.lastUpdated || todayInCairo(),
+    notes: slot.notes || null
+  };
+};
+
+const mapRowToBranchSlot = (row: any): BranchSpaceSlot => {
+  const cat = (row.space_category || 'واجهة زجاجية') as BranchSpaceSlot['slotType'];
+  const defaultPhoto = cat === 'واجهة زجاجية' || cat === 'شاشة ضوئية' ? 'facade' : 'shelf';
+  return {
+    id: row.id,
+    branchId: row.branch_id,
+    slotType: cat,
+    slotNumberOrName: row.slot_name || row.code_name || 'مساحة إعلانية',
+    photoUrl: sanitizeMediaUrlForDb(row.photo_url, defaultPhoto) || defaultPhoto,
+    photos: Array.isArray(row.photos) ? sanitizeMediaListForDb(row.photos) : undefined,
+    dimensions: row.dimensions || '4.0م × 2.5م',
+    monthlyPrice: Number(row.monthly_base_price) || 15000,
+    status: (row.current_status || 'vacant') as BranchSpaceSlot['status'],
+    assignedBookingId: row.assigned_booking_id || undefined,
+    assignedCompanyName: row.assigned_company_name || undefined,
+    assignedContractNumber: row.assigned_contract_number || undefined,
+    assignedStartDate: row.assigned_start_date || undefined,
+    assignedEndDate: row.assigned_end_date || undefined,
+    assignedArtworkUrl: row.assigned_artwork_url ? sanitizeMediaUrlForDb(row.assigned_artwork_url, '') || undefined : undefined,
+    lastUpdated: row.last_updated || (row.created_at ? toCairoDateString(row.created_at) : todayInCairo()),
+    notes: row.notes || undefined
+  };
+};
+
 /**
- * حفظ المساحة الإعلانية المصورة في جدول ad_spaces_inventory
- * + حفظ الصورة الحية وبيانات التسكين الكاملة في سجل ميتاداتا مرافق لضمان استعادتها بالكامل عند التحميل من السحابة
+ * حفظ المساحة الإعلانية مباشرة في الأعمدة الحقيقية لجدول ad_spaces_inventory دون أي ميتاداتا مصطنعة
  */
 export const upsertBranchSlotToSupabase = async (slot: BranchSpaceSlot, branches: Branch[]): Promise<boolean> => {
   const client = getSupabaseClient();
   if (!client) return false;
   try {
-    const branchUuid = resolveBranchUuid(slot.branchId, branches);
-    if (!branchUuid) return false;
-    const slotUuid = toDeterministicUuid(slot.id, '2');
-
-    const row = {
-      id: slotUuid,
-      branch_id: branchUuid,
-      space_category: String(slot.slotType || 'واجهة زجاجية').slice(0, 64),
-      code_name: String(slot.slotNumberOrName || slot.id).slice(0, 32),
-      dimensions: String(slot.dimensions || '4.0م × 2.5م').slice(0, 64),
-      monthly_base_price: Number(slot.monthlyPrice) || 15000,
-      current_status: slot.status || 'vacant'
-    };
+    const row = toBranchSlotRow(slot, branches);
+    if (!row) return false;
     const { error } = await client.from('ad_spaces_inventory').upsert([row], { onConflict: 'id' });
-    if (error) return false;
-
-    // حفظ الصورة الحية (photoUrl) وكافة تفاصيل التسكين والملاحظات في سجل ميتاداتا مرتبط بالمساحة
-    const metaId = toDeterministicUuid(`slot-meta:${slotUuid}`, 'a');
-    const fullSlotPayload: BranchSpaceSlot = {
-      ...slot,
-      id: slotUuid,
-      branchId: branchUuid
-    };
-    await client.from('field_tasks_reports').upsert([
-      {
-        id: metaId,
-        branch_id: branchUuid,
-        title: SLOT_META_MARKER,
-        category: String(slot.slotType || 'تجهيز أرفف').slice(0, 64),
-        assigned_staff: slotUuid,
-        timestamp: slot.lastUpdated || new Date().toISOString().split('T')[0],
-        photo_url: slot.photoUrl || 'facade',
-        status: 'verified',
-        company_name: slot.assignedCompanyName ? String(slot.assignedCompanyName).slice(0, 128) : null,
-        notes: JSON.stringify(fullSlotPayload)
-      }
-    ], { onConflict: 'id' });
-
-    return true;
+    return !error;
   } catch {
     return false;
   }
+};
+
+export const bulkUpsertBranchSlotsToSupabase = async (slots: BranchSpaceSlot[], branches: Branch[]): Promise<number> => {
+  const client = getSupabaseClient();
+  if (!client || slots.length === 0) return 0;
+  const rows = slots.map(s => toBranchSlotRow(s, branches)).filter((r): r is NonNullable<typeof r> => Boolean(r));
+  let saved = 0;
+  for (const batch of chunkArray(rows, 200)) {
+    const { error } = await client.from('ad_spaces_inventory').upsert(batch, { onConflict: 'id' });
+    if (!error) saved += batch.length;
+  }
+  return saved;
 };
 
 export const deleteBranchSlotDetailedFromSupabase = async (
@@ -1129,14 +1235,6 @@ export const deleteBranchSlotDetailedFromSupabase = async (
   if (!client) return { success: false, error: 'الخدمة غير متاحة حالياً. يرجى المحاولة بعد لحظات.' };
   try {
     const slotUuid = toDeterministicUuid(slotId, '2');
-    const metaId = toDeterministicUuid(`slot-meta:${slotUuid}`, 'a');
-    await client.from('field_tasks_reports').delete().eq('id', metaId);
-    await client
-      .from('field_tasks_reports')
-      .delete()
-      .eq('title', SLOT_META_MARKER)
-      .eq('assigned_staff', slotUuid);
-
     const { error } = await client.from('ad_spaces_inventory').delete().eq('id', slotUuid);
     if (error) {
       const code = String((error as any)?.code || '');
@@ -1167,46 +1265,48 @@ export const deleteBranchSlotFromSupabase = async (slotId: string): Promise<bool
   return res.success;
 };
 
-export const upsertBookingToSupabase = async (
+const toBookingRow = (
   booking: SpaceBooking,
   branches: Branch[],
   companies: PartnerCompany[]
-): Promise<boolean> => {
-  const client = getSupabaseClient();
-  if (!client) return false;
-  try {
-    const branchUuid = resolveBranchUuid(booking.branchId, branches, booking.branchName);
-    if (!branchUuid) return false;
+): { row: Record<string, any>; companyToEnsure?: PartnerCompany } | null => {
+  const branchUuid = resolveBranchUuid(booking.branchId, branches, booking.branchName);
+  if (!branchUuid) return null;
 
-    let companyObj = companies.find(c => c.id === booking.companyId || c.name === booking.companyName);
-    if (!companyObj) {
-      companyObj = {
-        id: booking.companyId || generateEntityUuid(),
-        name: booking.companyName || 'شركة شريكة',
-        brandCategory: 'مستحضرات تجميل وعناية',
-        contactPerson: 'مسؤول التعاقدات',
-        phone: '01000000000',
-        email: 'partner@company.com',
-        activeContracts: 1,
-        logoColor: 'orange'
-      };
-    }
-    await upsertCompanyToSupabase(companyObj);
+  let companyObj = companies.find(c => c.id === booking.companyId || c.name === booking.companyName);
+  let companyToEnsure: PartnerCompany | undefined;
+  if (!companyObj) {
+    companyObj = {
+      id: booking.companyId || generateEntityUuid(),
+      name: booking.companyName || 'شركة شريكة',
+      brandCategory: 'مستحضرات تجميل وعناية',
+      contactPerson: 'مسؤول التعاقدات',
+      phone: '01000000000',
+      email: 'partner@company.com',
+      activeContracts: 1,
+      logoColor: 'orange'
+    };
+    companyToEnsure = companyObj;
+  }
 
-    const companyUuid = toDeterministicUuid(companyObj.id, '1');
-    const bookingUuid = toDeterministicUuid(booking.id, '3');
+  const companyUuid = toDeterministicUuid(companyObj.id, '1');
+  const bookingUuid = toDeterministicUuid(booking.id, '3');
 
-    const bookingExtendedNotes = (booking.preliminaryApprovedBy || booking.finalApprovedBy)
-      ? JSON.stringify({
-          userNotes: booking.notes || '',
-          preliminaryApprovedBy: booking.preliminaryApprovedBy,
-          preliminaryApprovedAt: booking.preliminaryApprovedAt,
-          finalApprovedBy: booking.finalApprovedBy,
-          finalApprovedAt: booking.finalApprovedAt
-        })
-      : (booking.notes || null);
+  const bookingExtendedNotes = (booking.preliminaryApprovedBy || booking.finalApprovedBy)
+    ? JSON.stringify({
+        userNotes: booking.notes || '',
+        preliminaryApprovedBy: booking.preliminaryApprovedBy,
+        preliminaryApprovedAt: booking.preliminaryApprovedAt,
+        finalApprovedBy: booking.finalApprovedBy,
+        finalApprovedAt: booking.finalApprovedAt
+      })
+    : (booking.notes || null);
 
-    const row = {
+  const cleanArt = sanitizeMediaUrlForDb(booking.artworkUrl || booking.livePhotoProofUrl, '');
+
+  return {
+    companyToEnsure,
+    row: {
       id: bookingUuid,
       contract_number: String(booking.contractNumber || `TAY-REQ-${bookingUuid.slice(0, 6).toUpperCase()}`).slice(0, 64),
       company_id: companyUuid,
@@ -1218,15 +1318,69 @@ export const upsertBookingToSupabase = async (
       agreed_price: Number(booking.agreedPrice) || 0,
       booking_source: String(booking.bookingSource || 'marketing_office').slice(0, 32),
       status: String(booking.status || 'active').slice(0, 32),
-      artwork_url: booking.artworkUrl || booking.livePhotoProofUrl || null,
+      artwork_url: cleanArt || null,
       notes: bookingExtendedNotes
-    };
-    const { error } = await client.from('space_bookings').upsert([row], { onConflict: 'id' });
+    }
+  };
+};
+
+export const upsertBookingToSupabase = async (
+  booking: SpaceBooking,
+  branches: Branch[],
+  companies: PartnerCompany[]
+): Promise<boolean> => {
+  const client = getSupabaseClient();
+  if (!client) return false;
+  try {
+    const built = toBookingRow(booking, branches, companies);
+    if (!built) return false;
+    if (built.companyToEnsure) {
+      await upsertCompanyToSupabase(built.companyToEnsure);
+    } else {
+      const existingComp = companies.find(c => c.id === booking.companyId || c.name === booking.companyName);
+      if (existingComp) {
+        const compUuid = toDeterministicUuid(existingComp.id, '1');
+        const { data: exists } = await client.from('partner_companies').select('id').eq('id', compUuid).maybeSingle();
+        if (!exists) await upsertCompanyToSupabase(existingComp);
+      }
+    }
+    const { error } = await client.from('space_bookings').upsert([built.row], { onConflict: 'id' });
     return !error;
   } catch {
     return false;
   }
 };
+
+export const bulkUpsertBookingsToSupabase = async (
+  bookings: SpaceBooking[],
+  branches: Branch[],
+  companies: PartnerCompany[]
+): Promise<number> => {
+  const client = getSupabaseClient();
+  if (!client || bookings.length === 0) return 0;
+
+  const missingCompanies = new Map<string, PartnerCompany>();
+  const rows: Record<string, any>[] = [];
+  for (const bk of bookings) {
+    const built = toBookingRow(bk, branches, companies);
+    if (!built) continue;
+    if (built.companyToEnsure) {
+      missingCompanies.set(built.companyToEnsure.id, built.companyToEnsure);
+    }
+    rows.push(built.row);
+  }
+  if (missingCompanies.size > 0) {
+    await bulkUpsertCompaniesToSupabase(Array.from(missingCompanies.values()));
+  }
+
+  let saved = 0;
+  for (const batch of chunkArray(rows, 200)) {
+    const { error } = await client.from('space_bookings').upsert(batch, { onConflict: 'id' });
+    if (!error) saved += batch.length;
+  }
+  return saved;
+};
+
 
 export const deleteBookingDetailedFromSupabase = async (
   bookingId: string
@@ -1359,7 +1513,7 @@ const mapEventRowsToMarketingEvents = (
       preliminaryApprovedAt: extra.preliminaryApprovedAt,
       finalApprovedBy: extra.finalApprovedBy,
       finalApprovedAt: extra.finalApprovedAt,
-      requestNumber: extra.requestNumber,
+      requestNumber: row.request_number || extra.requestNumber,
       requesterName: extra.requesterName,
       requesterPhone: extra.requesterPhone,
       requesterEmail: extra.requesterEmail,
@@ -1373,6 +1527,117 @@ const mapEventRowsToMarketingEvents = (
   });
 };
 
+const toEventAndPromoterRows = (
+  event: MarketingEvent,
+  branches: Branch[],
+  companies: PartnerCompany[]
+): {
+  eventUuid: string;
+  eventRow: Record<string, any>;
+  promoterRows: Record<string, any>[];
+  companyToEnsure?: PartnerCompany;
+} | null => {
+  const branchUuid = resolveBranchUuid(event.branchId, branches, event.branchName);
+  if (!branchUuid) return null;
+
+  const companyObj = companies.find(c => c.id === event.companyId || c.name === event.companyName);
+  const companyUuid = toDeterministicUuid(companyObj?.id || event.companyId || event.companyName || 'company', '1');
+  const eventUuid = toDeterministicUuid(event.id, '4');
+
+  const promoterRows = (event.promoters || []).map((p, idx) => ({
+    id: toDeterministicUuid(`${eventUuid}-prom-${p.id || idx}`, '5'),
+    event_id: eventUuid,
+    name: String(p.name || 'بروموتر').slice(0, 128),
+    phone: p.phone ? String(p.phone).slice(0, 32) : null,
+    check_in_time: p.checkInTime ? String(p.checkInTime).slice(0, 32) : null,
+    check_out_time: p.checkOutTime ? String(p.checkOutTime).slice(0, 32) : null,
+    status: String(p.status || 'scheduled').slice(0, 32),
+    sales_achieved: Number(p.salesAchieved) || 0
+  }));
+
+  const promotersExtra: Record<string, { notes?: string; lastAttendanceDate?: string }> = {};
+  (event.promoters || []).forEach((p, idx) => {
+    if (p.notes || p.lastAttendanceDate) {
+      const pUuid = promoterRows[idx].id;
+      promotersExtra[pUuid] = {
+        notes: p.notes || undefined,
+        lastAttendanceDate: p.lastAttendanceDate || undefined
+      };
+    }
+  });
+
+  const extendedNotes = JSON.stringify({
+    userNotes: event.notes || '',
+    eventType: event.eventType,
+    bookingSubmittedDate: event.bookingSubmittedDate,
+    targetMonth: event.targetMonth,
+    isBookedFromDay22Rule: event.isBookedFromDay22Rule,
+    promotionalOfferTitle: event.promotionalOfferTitle,
+    discountPercentage: event.discountPercentage,
+    campaignType: event.campaignType,
+    companyName: event.companyName,
+    branchName: event.branchName,
+    branchIds: event.branchIds,
+    branchNames: event.branchNames,
+    sellingBranchType: event.sellingBranchType,
+    sellingBranchId: event.sellingBranchId,
+    sellingBranchName: event.sellingBranchName,
+    expenses: event.expenses,
+    otherRevenues: event.otherRevenues,
+    availableItems: event.availableItems,
+    availableItemsSummary: event.availableItemsSummary,
+    grossProfitPercentage: event.grossProfitPercentage,
+    approvalStatus: event.approvalStatus,
+    preliminaryApprovedBy: event.preliminaryApprovedBy,
+    preliminaryApprovedAt: event.preliminaryApprovedAt,
+    finalApprovedBy: event.finalApprovedBy,
+    finalApprovedAt: event.finalApprovedAt,
+    requestNumber: event.requestNumber,
+    requesterName: event.requesterName,
+    requesterPhone: event.requesterPhone,
+    requesterEmail: event.requesterEmail,
+    adminResponseNote: event.adminResponseNote,
+    adminRespondedBy: event.adminRespondedBy,
+    adminRespondedAt: event.adminRespondedAt,
+    auditLog: Array.isArray(event.auditLog) && event.auditLog.length > 0 ? event.auditLog.slice(-40) : undefined,
+    promotersExtra: Object.keys(promotersExtra).length > 0 ? promotersExtra : undefined
+  });
+
+  const companyToEnsure: PartnerCompany = companyObj
+    ? { ...companyObj, id: companyUuid }
+    : {
+        id: companyUuid,
+        name: event.companyName || 'شركة راعية',
+        brandCategory: 'مستحضرات تجميل وعناية',
+        contactPerson: event.requesterName || 'منسق الفعاليات',
+        phone: event.requesterPhone || '',
+        email: event.requesterEmail || '',
+        activeContracts: 1,
+        logoColor: event.scope === 'outdoor_campaign' ? 'purple' : 'emerald'
+      };
+
+  return {
+    eventUuid,
+    companyToEnsure,
+    eventRow: {
+      id: eventUuid,
+      title: String(event.title || 'فعالية ترويجية').slice(0, 256),
+      scope: String(event.scope || 'internal_branch').slice(0, 32),
+      branch_id: branchUuid,
+      company_id: companyUuid,
+      request_number: event.requestNumber ? String(event.requestNumber).slice(0, 64) : null,
+      start_date: event.startDate,
+      end_date: event.endDate >= event.startDate ? event.endDate : event.startDate,
+      promoter_count: Number(event.promoterCount) || Math.max(1, promoterRows.length),
+      target_sales_revenue: Number(event.targetSalesRevenue) || 0,
+      actual_sales_revenue: Number(event.actualSalesRevenue) || 0,
+      status: String(event.status || 'scheduled').slice(0, 32),
+      notes: extendedNotes
+    },
+    promoterRows
+  };
+};
+
 export const upsertEventDetailedToSupabase = async (
   event: MarketingEvent,
   branches: Branch[],
@@ -1381,129 +1646,35 @@ export const upsertEventDetailedToSupabase = async (
   const client = getSupabaseClient();
   if (!client) return { success: false, error: 'الخدمة غير متاحة حالياً. يرجى المحاولة بعد لحظات.' };
   try {
-    const branchUuid = resolveBranchUuid(event.branchId, branches, event.branchName);
-    if (!branchUuid) {
+    const built = toEventAndPromoterRows(event, branches, companies);
+    if (!built) {
       return { success: false, error: 'تعذر التحقق من الفرع المختار. يرجى إعادة اختيار الفرع والمحاولة مرة أخرى.' };
     }
 
-    const companyObj = companies.find(c => c.id === event.companyId || c.name === event.companyName);
-    const companyUuid = toDeterministicUuid(companyObj?.id || event.companyId || event.companyName || 'company', '1');
-
-    // تجنب الكتابة فوق بيانات شركة موجودة بالفعل أو مسح رقمها/بريدها ببيانات افتراضية
     const { data: existingCompanyRow } = await client
       .from('partner_companies')
       .select('id')
-      .eq('id', companyUuid)
+      .eq('id', built.eventRow.company_id)
       .maybeSingle();
 
-    if (!existingCompanyRow) {
-      const safeCompanyToCreate: PartnerCompany = companyObj
-        ? { ...companyObj, id: companyUuid }
-        : {
-            id: companyUuid,
-            name: event.companyName || 'شركة راعية',
-            brandCategory: 'مستحضرات تجميل وعناية',
-            contactPerson: event.requesterName || 'منسق الفعاليات',
-            phone: event.requesterPhone || '',
-            email: event.requesterEmail || '',
-            activeContracts: 1,
-            logoColor: event.scope === 'outdoor_campaign' ? 'purple' : 'emerald'
-          };
-      const compRes = await upsertCompanyDetailedToSupabase(safeCompanyToCreate);
+    if (!existingCompanyRow && built.companyToEnsure) {
+      const compRes = await upsertCompanyDetailedToSupabase(built.companyToEnsure);
       if (!compRes.success) {
         return { success: false, error: compRes.error || 'تعذر تسجيل بيانات الشركة حالياً. يرجى المحاولة مرة أخرى.' };
       }
     }
 
-    const eventUuid = toDeterministicUuid(event.id, '4');
-
-    const promoterRows = (event.promoters || []).map((p, idx) => ({
-      id: toDeterministicUuid(`${eventUuid}-prom-${p.id || idx}`, '5'),
-      event_id: eventUuid,
-      name: String(p.name || 'بروموتر').slice(0, 128),
-      phone: p.phone ? String(p.phone).slice(0, 32) : null,
-      check_in_time: p.checkInTime ? String(p.checkInTime).slice(0, 32) : null,
-      check_out_time: p.checkOutTime ? String(p.checkOutTime).slice(0, 32) : null,
-      status: String(p.status || 'scheduled').slice(0, 32),
-      sales_achieved: Number(p.salesAchieved) || 0
-    }));
-
-    const promotersExtra: Record<string, { notes?: string; lastAttendanceDate?: string }> = {};
-    (event.promoters || []).forEach((p, idx) => {
-      if (p.notes || p.lastAttendanceDate) {
-        const pUuid = promoterRows[idx].id;
-        promotersExtra[pUuid] = {
-          notes: p.notes || undefined,
-          lastAttendanceDate: p.lastAttendanceDate || undefined
-        };
-      }
-    });
-
-    // تخزين البيانات التكميلية للفعالية داخل حقل notes بصيغة منظمة قابلة للاسترجاع
-    const extendedNotes = JSON.stringify({
-      userNotes: event.notes || '',
-      eventType: event.eventType,
-      bookingSubmittedDate: event.bookingSubmittedDate,
-      targetMonth: event.targetMonth,
-      isBookedFromDay22Rule: event.isBookedFromDay22Rule,
-      promotionalOfferTitle: event.promotionalOfferTitle,
-      discountPercentage: event.discountPercentage,
-      campaignType: event.campaignType,
-      companyName: event.companyName,
-      branchName: event.branchName,
-      branchIds: event.branchIds,
-      branchNames: event.branchNames,
-      sellingBranchType: event.sellingBranchType,
-      sellingBranchId: event.sellingBranchId,
-      sellingBranchName: event.sellingBranchName,
-      expenses: event.expenses,
-      otherRevenues: event.otherRevenues,
-      availableItems: event.availableItems,
-      availableItemsSummary: event.availableItemsSummary,
-      grossProfitPercentage: event.grossProfitPercentage,
-      approvalStatus: event.approvalStatus,
-      preliminaryApprovedBy: event.preliminaryApprovedBy,
-      preliminaryApprovedAt: event.preliminaryApprovedAt,
-      finalApprovedBy: event.finalApprovedBy,
-      finalApprovedAt: event.finalApprovedAt,
-      requestNumber: event.requestNumber,
-      requesterName: event.requesterName,
-      requesterPhone: event.requesterPhone,
-      requesterEmail: event.requesterEmail,
-      adminResponseNote: event.adminResponseNote,
-      adminRespondedBy: event.adminRespondedBy,
-      adminRespondedAt: event.adminRespondedAt,
-      auditLog: Array.isArray(event.auditLog) && event.auditLog.length > 0 ? event.auditLog.slice(-40) : undefined,
-      promotersExtra: Object.keys(promotersExtra).length > 0 ? promotersExtra : undefined
-    });
-
-    const row = {
-      id: eventUuid,
-      title: String(event.title || 'فعالية ترويجية').slice(0, 256),
-      scope: String(event.scope || 'internal_branch').slice(0, 32),
-      branch_id: branchUuid,
-      company_id: companyUuid,
-      start_date: event.startDate,
-      end_date: event.endDate >= event.startDate ? event.endDate : event.startDate,
-      promoter_count: Number(event.promoterCount) || Math.max(1, promoterRows.length),
-      target_sales_revenue: Number(event.targetSalesRevenue) || 0,
-      actual_sales_revenue: Number(event.actualSalesRevenue) || 0,
-      status: String(event.status || 'scheduled').slice(0, 32),
-      notes: extendedNotes
-    };
-
-    const { error } = await client.from('marketing_events').upsert([row], { onConflict: 'id' });
+    const { error } = await client.from('marketing_events').upsert([built.eventRow], { onConflict: 'id' });
     if (error) {
       return { success: false, error: formatSupabaseWriteError(error, 'تعذر حفظ بيانات الفعالية حالياً. يرجى المحاولة مرة أخرى.') };
     }
 
-    // مزامنة جدول البروموترات دون التسبب في التراجع عن حفظ الفعالية الأساسية إن تعثرت مزامنة البروموترات
     try {
       const { data: existingProms } = await client
         .from('event_promoters')
         .select('id')
-        .eq('event_id', eventUuid);
-      const keepIds = new Set(promoterRows.map(p => p.id));
+        .eq('event_id', built.eventUuid);
+      const keepIds = new Set(built.promoterRows.map(p => p.id));
       const removedIds = (existingProms || [])
         .map((r: any) => r.id)
         .filter((pid: string) => pid && !keepIds.has(pid));
@@ -1512,10 +1683,10 @@ export const upsertEventDetailedToSupabase = async (
         await client.from('event_promoters').delete().in('id', removedIds);
       }
 
-      if (promoterRows.length > 0) {
+      if (built.promoterRows.length > 0) {
         const { error: promErr } = await client
           .from('event_promoters')
-          .upsert(promoterRows, { onConflict: 'id' });
+          .upsert(built.promoterRows, { onConflict: 'id' });
         if (promErr) {
           console.warn('[TayGroup] Secondary event_promoters sync warning:', promErr);
         }
@@ -1528,6 +1699,49 @@ export const upsertEventDetailedToSupabase = async (
   } catch (err: any) {
     return { success: false, error: toFriendlyUserError(err, 'تعذر حفظ الطلب حالياً. يرجى التأكد من الاتصال والمحاولة مرة أخرى.') };
   }
+};
+
+export const bulkUpsertEventsToSupabase = async (
+  events: MarketingEvent[],
+  branches: Branch[],
+  companies: PartnerCompany[]
+): Promise<number> => {
+  const client = getSupabaseClient();
+  if (!client || events.length === 0) return 0;
+
+  const eventRows: Record<string, any>[] = [];
+  const promoterRows: Record<string, any>[] = [];
+  const ensureCompanies = new Map<string, PartnerCompany>();
+
+  for (const ev of events) {
+    const built = toEventAndPromoterRows(ev, branches, companies);
+    if (!built) continue;
+    eventRows.push(built.eventRow);
+    promoterRows.push(...built.promoterRows);
+    if (built.companyToEnsure) {
+      ensureCompanies.set(built.companyToEnsure.id, built.companyToEnsure);
+    }
+  }
+
+  if (ensureCompanies.size > 0) {
+    const compIds = Array.from(ensureCompanies.keys());
+    const { data: existingComps } = await client.from('partner_companies').select('id').in('id', compIds);
+    const existingSet = new Set((existingComps || []).map((r: any) => r.id));
+    const missing = Array.from(ensureCompanies.values()).filter(c => !existingSet.has(c.id));
+    if (missing.length > 0) {
+      await bulkUpsertCompaniesToSupabase(missing);
+    }
+  }
+
+  let saved = 0;
+  for (const batch of chunkArray(eventRows, 200)) {
+    const { error } = await client.from('marketing_events').upsert(batch, { onConflict: 'id' });
+    if (!error) saved += batch.length;
+  }
+  for (const batch of chunkArray(promoterRows, 300)) {
+    await client.from('event_promoters').upsert(batch, { onConflict: 'id' });
+  }
+  return saved;
 };
 
 export const upsertEventToSupabase = async (
@@ -1606,23 +1820,42 @@ export const deleteEventFromSupabase = async (eventId: string): Promise<boolean>
 };
 
 /**
- * جلب لحظي خفيف للفعاليات والبروموترات والشركات فقط (يُستخدم مع الاستماع اللحظي Realtime)
+ * جلب لحظي للفعاليات والبروموترات والشركات فقط مع احترام عزل الفرع لمستخدم الفرع
  */
 export const fetchEventsFromSupabase = async (
-  existingBranches: Branch[]
+  existingBranches: Branch[],
+  options?: { branchId?: string; pageSize?: number }
 ): Promise<{ events: MarketingEvent[]; companies: PartnerCompany[] } | null> => {
   const client = getSupabaseClient();
   if (!client) return null;
   try {
-    const [eventsRes, promotersRes, compRes] = await Promise.all([
-      fetchAllTableRows(client, 'marketing_events', { column: 'created_at', ascending: false }),
-      fetchAllTableRows(client, 'event_promoters'),
-      fetchAllTableRows(client, 'partner_companies', { column: 'created_at', ascending: false })
+    const pageSize = options?.pageSize || 200;
+    let evQuery = client
+      .from('marketing_events')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .range(0, pageSize - 1);
+    if (options?.branchId && isValidUuid(options.branchId)) {
+      evQuery = evQuery.eq('branch_id', options.branchId);
+    }
+
+    const [eventsRes, compRes] = await Promise.all([
+      evQuery,
+      client.from('partner_companies').select('*').order('created_at', { ascending: false }).range(0, 499)
     ]);
 
-    if (eventsRes.error || promotersRes.error || compRes.error) {
-      console.warn('Error refreshing events from Supabase:', eventsRes.error || promotersRes.error || compRes.error);
+    if (eventsRes.error || compRes.error) {
+      console.warn('Error refreshing events from Supabase:', eventsRes.error || compRes.error);
       return null;
+    }
+
+    const eventIds = (eventsRes.data || []).map((r: any) => r.id).filter(Boolean);
+    let promoterRows: any[] = [];
+    if (eventIds.length > 0) {
+      for (const batchIds of chunkArray(eventIds, 150)) {
+        const { data: pData } = await client.from('event_promoters').select('*').in('event_id', batchIds);
+        if (pData) promoterRows.push(...pData);
+      }
     }
 
     const colors: PartnerCompany['logoColor'][] = ['emerald', 'blue', 'amber', 'purple', 'rose', 'orange'];
@@ -1653,7 +1886,7 @@ export const fetchEventsFromSupabase = async (
 
     const events = mapEventRowsToMarketingEvents(
       eventsRes.data || [],
-      promotersRes.data || [],
+      promoterRows,
       branchById,
       companyById
     );
@@ -1716,6 +1949,38 @@ export const subscribeToEventsRealtime = (
   };
 };
 
+const toInspectionAndChecklistRows = (inspection: PharmacyInspection, branches: Branch[]) => {
+  const branchUuid = resolveBranchUuid(inspection.branchId, branches, inspection.branchName);
+  if (!branchUuid) return null;
+  const inspUuid = toDeterministicUuid(inspection.id, '6');
+
+  const row = {
+    id: inspUuid,
+    branch_id: branchUuid,
+    auditor_name: String(inspection.auditorName || 'مفتش صيدلي').slice(0, 128),
+    inspection_date: inspection.inspectionDate,
+    inspection_type: String(inspection.inspectionType || 'دوري شهري').slice(0, 64),
+    total_items: Number(inspection.totalItems) || 12,
+    compliant_items: Number(inspection.compliantItems) || 12,
+    score_percentage: Number(inspection.scorePercentage) || 100,
+    status: String(inspection.status || 'compliant').slice(0, 32),
+    summary_notes: inspection.summaryNotes || null
+  };
+
+  const itemRows = (inspection.items || []).map((item, idx) => ({
+    id: toDeterministicUuid(`${inspUuid}-chk-${item.id || idx}`, '8'),
+    inspection_id: inspUuid,
+    category: String(item.category || 'tools').slice(0, 64),
+    item_description: item.itemDescription,
+    is_compliant: Boolean(item.isCompliant),
+    is_mandatory: Boolean(item.isMandatory),
+    notes: item.notes || null,
+    photo_url: sanitizeMediaUrlForDb(item.photoUrl, '') || null
+  }));
+
+  return { inspUuid, row, itemRows };
+};
+
 export const upsertInspectionToSupabase = async (
   inspection: PharmacyInspection,
   branches: Branch[]
@@ -1723,46 +1988,47 @@ export const upsertInspectionToSupabase = async (
   const client = getSupabaseClient();
   if (!client) return false;
   try {
-    const branchUuid = resolveBranchUuid(inspection.branchId, branches, inspection.branchName);
-    if (!branchUuid) return false;
-    const inspUuid = toDeterministicUuid(inspection.id, '6');
+    const built = toInspectionAndChecklistRows(inspection, branches);
+    if (!built) return false;
 
-    const row = {
-      id: inspUuid,
-      branch_id: branchUuid,
-      auditor_name: String(inspection.auditorName || 'مفتش صيدلي').slice(0, 128),
-      inspection_date: inspection.inspectionDate,
-      inspection_type: String(inspection.inspectionType || 'دوري شهري').slice(0, 64),
-      total_items: Number(inspection.totalItems) || 12,
-      compliant_items: Number(inspection.compliantItems) || 12,
-      score_percentage: Number(inspection.scorePercentage) || 100,
-      status: String(inspection.status || 'compliant').slice(0, 32),
-      summary_notes: inspection.summaryNotes || null
-    };
-
-    const { error } = await client.from('pharmacy_inspections').upsert([row], { onConflict: 'id' });
+    const { error } = await client.from('pharmacy_inspections').upsert([built.row], { onConflict: 'id' });
     if (error) return false;
 
-    // مسح البنود القديمة لهذا التفتيش ثم إدراج البنود المحدثة بأمان
-    await client.from('inspection_checklists').delete().eq('inspection_id', inspUuid);
-
-    if (inspection.items && inspection.items.length > 0) {
-      const itemRows = inspection.items.map((item, idx) => ({
-        id: toDeterministicUuid(`${inspUuid}-chk-${item.id || idx}`, '8'),
-        inspection_id: inspUuid,
-        category: String(item.category || 'tools').slice(0, 64),
-        item_description: item.itemDescription,
-        is_compliant: Boolean(item.isCompliant),
-        is_mandatory: Boolean(item.isMandatory),
-        notes: item.notes || null,
-        photo_url: item.photoUrl || null
-      }));
-      await client.from('inspection_checklists').upsert(itemRows, { onConflict: 'id' });
+    await client.from('inspection_checklists').delete().eq('inspection_id', built.inspUuid);
+    if (built.itemRows.length > 0) {
+      await client.from('inspection_checklists').upsert(built.itemRows, { onConflict: 'id' });
     }
     return true;
   } catch {
     return false;
   }
+};
+
+export const bulkUpsertInspectionsToSupabase = async (
+  inspections: PharmacyInspection[],
+  branches: Branch[]
+): Promise<number> => {
+  const client = getSupabaseClient();
+  if (!client || inspections.length === 0) return 0;
+
+  const inspRows: Record<string, any>[] = [];
+  const chkRows: Record<string, any>[] = [];
+  for (const insp of inspections) {
+    const built = toInspectionAndChecklistRows(insp, branches);
+    if (!built) continue;
+    inspRows.push(built.row);
+    chkRows.push(...built.itemRows);
+  }
+
+  let saved = 0;
+  for (const batch of chunkArray(inspRows, 200)) {
+    const { error } = await client.from('pharmacy_inspections').upsert(batch, { onConflict: 'id' });
+    if (!error) saved += batch.length;
+  }
+  for (const batch of chunkArray(chkRows, 300)) {
+    await client.from('inspection_checklists').upsert(batch, { onConflict: 'id' });
+  }
+  return saved;
 };
 
 export const deleteInspectionDetailedFromSupabase = async (
@@ -1795,6 +2061,24 @@ export const deleteInspectionFromSupabase = async (inspectionId: string): Promis
   return res.success;
 };
 
+const toFieldReportRow = (report: FieldTaskReport, branches: Branch[]) => {
+  const branchUuid = resolveBranchUuid(report.branchId, branches, report.branchName);
+  if (!branchUuid) return null;
+  const repUuid = toDeterministicUuid(report.id, '7');
+  return {
+    id: repUuid,
+    branch_id: branchUuid,
+    title: String(report.title || 'تقرير توثيق ميداني').slice(0, 256),
+    category: String(report.category || 'تجهيز أرفف').slice(0, 64),
+    assigned_staff: String(report.assignedStaff || 'مسؤول الفرع').slice(0, 128),
+    timestamp: String(report.timestamp || todayInCairo()).slice(0, 64),
+    photo_url: sanitizeMediaUrlForDb(report.photoUrl, 'facade'),
+    status: String(report.status || 'verified').slice(0, 32),
+    company_name: report.companyName ? String(report.companyName).slice(0, 128) : null,
+    notes: report.notes || null
+  };
+};
+
 export const upsertFieldReportToSupabase = async (
   report: FieldTaskReport,
   branches: Branch[]
@@ -1802,21 +2086,8 @@ export const upsertFieldReportToSupabase = async (
   const client = getSupabaseClient();
   if (!client) return false;
   try {
-    const branchUuid = resolveBranchUuid(report.branchId, branches, report.branchName);
-    if (!branchUuid) return false;
-    const repUuid = toDeterministicUuid(report.id, '7');
-    const row = {
-      id: repUuid,
-      branch_id: branchUuid,
-      title: String(report.title || 'تقرير توثيق ميداني').slice(0, 256),
-      category: String(report.category || 'تجهيز أرفف').slice(0, 64),
-      assigned_staff: String(report.assignedStaff || 'مسؤول الفرع').slice(0, 128),
-      timestamp: String(report.timestamp || new Date().toISOString().split('T')[0]).slice(0, 64),
-      photo_url: report.photoUrl || 'facade',
-      status: String(report.status || 'verified').slice(0, 32),
-      company_name: report.companyName ? String(report.companyName).slice(0, 128) : null,
-      notes: report.notes || null
-    };
+    const row = toFieldReportRow(report, branches);
+    if (!row) return false;
     const { error } = await client.from('field_tasks_reports').upsert([row], { onConflict: 'id' });
     return !error;
   } catch {
@@ -1824,436 +2095,721 @@ export const upsertFieldReportToSupabase = async (
   }
 };
 
-/**
- * حفظ حالة البروموترز الدائمين وقوالب التفتيش المخصصة والكلاسات المخصصة للفروع في السحابة
- */
-export const upsertExtendedAppStateToSupabase = async (
-  branches: Branch[],
-  permanentPromoters: PermanentPromoterSchedule[],
-  inspectionTemplates: InspectionTemplateItem[],
-  availableClasses?: string[],
-  spaceCategories?: AdSpaceCategoryItem[],
-  _deprecatedSystemUsers?: SystemUser[],
-  promoterAttendanceLogs?: PromoterAttendanceEntry[]
-): Promise<boolean> => {
+export const bulkUpsertFieldReportsToSupabase = async (
+  reports: FieldTaskReport[],
+  branches: Branch[]
+): Promise<number> => {
+  const client = getSupabaseClient();
+  if (!client || reports.length === 0) return 0;
+  const rows = reports.map(r => toFieldReportRow(r, branches)).filter((r): r is NonNullable<typeof r> => Boolean(r));
+  let saved = 0;
+  for (const batch of chunkArray(rows, 200)) {
+    const { error } = await client.from('field_tasks_reports').upsert(batch, { onConflict: 'id' });
+    if (!error) saved += batch.length;
+  }
+  return saved;
+};
+
+// ============================================================================
+// الجداول الحقيقية الجديدة: space_categories, inspection_templates, app_settings,
+// permanent_promoters, promoter_attendance + توليد الأرقام عبر PostgreSQL SEQUENCE
+// ============================================================================
+
+export const nextSequenceCodeViaRpc = async (
+  kind: 'event_indoor' | 'event_outdoor' | 'portal_request' | 'contract'
+): Promise<string | null> => {
+  const client = getSupabaseClient();
+  if (!client) return null;
+  try {
+    const { data, error } = await client.rpc('next_sequence_code', { p_kind: kind });
+    if (error || !data) return null;
+    return String(data);
+  } catch {
+    return null;
+  }
+};
+
+const toSpaceCategoryRow = (cat: AdSpaceCategoryItem, sortOrder = 0) => ({
+  id: String(cat.id || `cat-${sortOrder + 1}`),
+  name: String(cat.name || 'مساحة إعلانية').slice(0, 128),
+  full_title: String(cat.fullTitle || cat.name || 'مساحة إعلانية').slice(0, 256),
+  default_dimensions: String(cat.defaultDimensions || '4.0م × 2.5م').slice(0, 64),
+  default_monthly_price: Number(cat.defaultMonthlyPrice) || 15000,
+  class_prices: cat.classPrices || {},
+  description: cat.description || '',
+  default_photo_url: sanitizeMediaUrlForDb(cat.defaultPhotoUrl, 'facade'),
+  photos: sanitizeMediaListForDb(cat.photos),
+  sort_order: sortOrder,
+  updated_at: new Date().toISOString()
+});
+
+const mapRowToSpaceCategory = (row: any): AdSpaceCategoryItem => ({
+  id: String(row.id),
+  name: String(row.name || ''),
+  fullTitle: row.full_title ? String(row.full_title) : String(row.name || ''),
+  defaultDimensions: String(row.default_dimensions || '4.0م × 2.5م'),
+  defaultMonthlyPrice: Number(row.default_monthly_price) || 15000,
+  classPrices: row.class_prices && typeof row.class_prices === 'object' ? row.class_prices : undefined,
+  description: row.description ? String(row.description) : '',
+  defaultPhotoUrl: sanitizeMediaUrlForDb(row.default_photo_url, 'facade') || 'facade',
+  photos: Array.isArray(row.photos) ? sanitizeMediaListForDb(row.photos) : []
+});
+
+export const upsertSpaceCategoryToSupabase = async (cat: AdSpaceCategoryItem, sortOrder = 0): Promise<boolean> => {
   const client = getSupabaseClient();
   if (!client) return false;
   try {
-    const firstBranchUuid = branches.find(b => isValidUuid(b.id))?.id;
-    if (!firstBranchUuid) return false;
-
-    const branchClassOverrides: Record<string, string> = {};
-    const branchEmailOverrides: Record<string, { branchEmail?: string; ownerEmail?: string; edaManagerEmail?: string }> = {};
-    branches.forEach(b => {
-      if (b.code && b.classTier) {
-        branchClassOverrides[b.code] = b.classTier;
-      }
-      if (b.code && (b.branchEmail || b.ownerEmail || b.edaManagerEmail)) {
-        branchEmailOverrides[b.code] = {
-          branchEmail: b.branchEmail || '',
-          ownerEmail: b.ownerEmail || '',
-          edaManagerEmail: b.edaManagerEmail || ''
-        };
-      }
-    });
-
-    const classSet = new Set<string>(['Class A+', 'Class A', 'Class B', 'Class C']);
-    if (availableClasses) {
-      availableClasses.forEach(c => { if (c && c.trim()) classSet.add(c.trim()); });
-    }
-    branches.forEach(b => {
-      if (b.classTier && b.classTier.trim()) classSet.add(b.classTier.trim());
-    });
-
-    let resolvedAttendance = promoterAttendanceLogs;
-    if (!resolvedAttendance && typeof window !== 'undefined') {
-      try {
-        const raw = localStorage.getItem('tay_group_v2_promoter_attendance');
-        if (raw) resolvedAttendance = JSON.parse(raw);
-      } catch {
-        // ignore
-      }
-    }
-
-    // لا يتم تخزين بيانات المستخدمين أو كلمات المرور مطلقاً داخل __APP_STATE_META__
-    const payload = JSON.stringify({
-      permanentPromoters,
-      inspectionTemplates,
-      availableClasses: Array.from(classSet),
-      spaceCategories: spaceCategories || undefined,
-      promoterAttendanceLogs: resolvedAttendance || undefined,
-      branchClassOverrides,
-      branchEmailOverrides,
-      updatedAt: new Date().toISOString()
-    });
-
-    const { error } = await client.from('field_tasks_reports').upsert([
-      {
-        id: APP_STATE_META_UUID,
-        branch_id: firstBranchUuid,
-        title: APP_STATE_META_MARKER,
-        category: 'توثيق تفتيش صيدلي',
-        assigned_staff: 'SYSTEM_SYNC',
-        timestamp: new Date().toISOString().split('T')[0],
-        photo_url: 'facade',
-        status: 'verified',
-        company_name: null,
-        notes: payload
-      }
-    ], { onConflict: 'id' });
+    const { error } = await client.from('space_categories').upsert([toSpaceCategoryRow(cat, sortOrder)], { onConflict: 'id' });
     return !error;
   } catch {
     return false;
   }
 };
 
-/**
- * جلب كافة الصفوف من جدول Supabase على دفعات (1000 صف بكل دفعة) لتفادي حد PostgREST الافتراضي
- * الذي كان يتسبب في فقدان APP_STATE_META و __SLOT_META__ عند تجاوز 1000 سجل.
- */
-const fetchAllTableRows = async (
-  client: SupabaseClient,
-  table: string,
-  orderBy?: { column: string; ascending: boolean }
-): Promise<{ data: any[]; error: any }> => {
-  const pageSize = 1000;
-  const allRows: any[] = [];
-  let from = 0;
-
-  while (from < 20000) {
-    let query = client.from(table).select('*');
-    if (orderBy) {
-      query = query.order(orderBy.column, { ascending: orderBy.ascending });
-    }
-    const { data, error } = await query.range(from, from + pageSize - 1);
-    if (error) {
-      return { data: allRows, error };
-    }
-    const batch = Array.isArray(data) ? data : [];
-    allRows.push(...batch);
-    if (batch.length < pageSize) {
-      break;
-    }
-    from += pageSize;
+export const bulkUpsertSpaceCategoriesToSupabase = async (cats: AdSpaceCategoryItem[]): Promise<boolean> => {
+  const client = getSupabaseClient();
+  if (!client || cats.length === 0) return false;
+  try {
+    const rows = cats.map((c, idx) => toSpaceCategoryRow(c, idx));
+    const { error } = await client.from('space_categories').upsert(rows, { onConflict: 'id' });
+    return !error;
+  } catch {
+    return false;
   }
-
-  return { data: allRows, error: null };
 };
 
-/**
- * جلب كافة بيانات المنظومة من الجداول الـ 9 في Supabase (بما فيها الصور المرفوعة والمساحات والعقود والتقارير)
- */
-export const fetchAllEntitiesFromSupabase = async (
-  existingBranches?: Branch[]
-): Promise<{
-  branches: Branch[] | null;
-  companies: PartnerCompany[];
-  branchSlots: BranchSpaceSlot[];
-  bookings: SpaceBooking[];
-  events: MarketingEvent[];
-  permanentPromoters: PermanentPromoterSchedule[] | null;
-  inspections: PharmacyInspection[];
-  fieldReports: FieldTaskReport[];
-  inspectionTemplates: InspectionTemplateItem[] | null;
-  availableClasses: string[] | null;
-  spaceCategories: AdSpaceCategoryItem[] | null;
-  systemUsers: SystemUser[] | null;
-  promoterAttendanceLogs: PromoterAttendanceEntry[] | null;
-  branchClassOverrides: Record<string, string> | null;
-  branchEmailOverrides: Record<string, { branchEmail?: string; ownerEmail?: string; edaManagerEmail?: string }> | null;
-  tableErrors?: {
-    companies?: boolean;
-    branchSlots?: boolean;
-    bookings?: boolean;
-    events?: boolean;
-    inspections?: boolean;
-    fieldReports?: boolean;
-    appStateMeta?: boolean;
+export const deleteSpaceCategoryFromSupabase = async (catId: string): Promise<boolean> => {
+  const client = getSupabaseClient();
+  if (!client) return false;
+  try {
+    const { error } = await client.from('space_categories').delete().eq('id', String(catId));
+    return !error;
+  } catch {
+    return false;
+  }
+};
+
+const toInspectionTemplateRow = (tpl: InspectionTemplateItem, sortOrder = 0) => ({
+  id: String(tpl.id || `tmpl-${sortOrder + 1}`),
+  category: String(tpl.category || 'tools').slice(0, 64),
+  category_title: String(tpl.categoryTitle || '').slice(0, 128),
+  item_description: String(tpl.itemDescription || ''),
+  is_mandatory: Boolean(tpl.isMandatory),
+  guidance_notes: tpl.guidanceNotes || null,
+  reference_standard: tpl.referenceStandard || null,
+  display_order: tpl.displayOrder !== undefined ? Number(tpl.displayOrder) : sortOrder,
+  updated_at: new Date().toISOString()
+});
+
+const mapRowToInspectionTemplate = (row: any): InspectionTemplateItem => ({
+  id: String(row.id),
+  category: (row.category || 'tools') as InspectionTemplateItem['category'],
+  categoryTitle: String(row.category_title || ''),
+  itemDescription: String(row.item_description || ''),
+  isMandatory: Boolean(row.is_mandatory),
+  guidanceNotes: row.guidance_notes || undefined,
+  referenceStandard: row.reference_standard || undefined,
+  displayOrder: row.display_order !== null && row.display_order !== undefined ? Number(row.display_order) : undefined
+});
+
+export const upsertInspectionTemplateToSupabase = async (tpl: InspectionTemplateItem, sortOrder = 0): Promise<boolean> => {
+  const client = getSupabaseClient();
+  if (!client) return false;
+  try {
+    const { error } = await client.from('inspection_templates').upsert([toInspectionTemplateRow(tpl, sortOrder)], { onConflict: 'id' });
+    return !error;
+  } catch {
+    return false;
+  }
+};
+
+export const bulkUpsertInspectionTemplatesToSupabase = async (templates: InspectionTemplateItem[]): Promise<boolean> => {
+  const client = getSupabaseClient();
+  if (!client || templates.length === 0) return false;
+  try {
+    const rows = templates.map((t, idx) => toInspectionTemplateRow(t, idx));
+    const { error } = await client.from('inspection_templates').upsert(rows, { onConflict: 'id' });
+    return !error;
+  } catch {
+    return false;
+  }
+};
+
+export const deleteInspectionTemplateFromSupabase = async (tplId: string): Promise<boolean> => {
+  const client = getSupabaseClient();
+  if (!client) return false;
+  try {
+    const { error } = await client.from('inspection_templates').delete().eq('id', String(tplId));
+    return !error;
+  } catch {
+    return false;
+  }
+};
+
+export const upsertAvailableClassesSettingToSupabase = async (classes: string[]): Promise<boolean> => {
+  const client = getSupabaseClient();
+  if (!client) return false;
+  try {
+    const { error } = await client
+      .from('app_settings')
+      .upsert(
+        [{ key: 'available_classes', value: classes, updated_at: new Date().toISOString() }],
+        { onConflict: 'key' }
+      );
+    return !error;
+  } catch {
+    return false;
+  }
+};
+
+const toPermanentPromoterRow = (prom: PermanentPromoterSchedule, branches: Branch[]) => {
+  const branchUuid = resolveBranchUuid(prom.branchId, branches, prom.branchName);
+  if (!branchUuid) return null;
+  const companyUuid = prom.companyId ? toDeterministicUuid(prom.companyId, '1') : null;
+  return {
+    id: isValidUuid(prom.id) ? prom.id : toDeterministicUuid(prom.id, '9'),
+    promoter_name: String(prom.promoterName || '').slice(0, 128),
+    promoter_phone: String(prom.promoterPhone || '').slice(0, 32),
+    company_id: companyUuid,
+    company_name: String(prom.companyName || '').slice(0, 128),
+    branch_id: branchUuid,
+    branch_name: String(prom.branchName || '').slice(0, 256),
+    product_line: String(prom.productLine || ''),
+    assigned_days: Array.isArray(prom.assignedDays) ? prom.assignedDays : [],
+    shift_hours: String(prom.shiftHours || '10:00 ص - 06:00 م').slice(0, 64),
+    monthly_target_sales: Number(prom.monthlyTargetSales) || 0,
+    annual_contract_year: Number(prom.year) || 2026,
+    status: String(prom.status || 'active').slice(0, 32),
+    is_active: prom.status === 'active',
+    monthly_evaluations: prom.monthlyEvaluations && typeof prom.monthlyEvaluations === 'object' ? prom.monthlyEvaluations : {},
+    notes: prom.notes || null,
+    last_annual_update: prom.lastAnnualUpdate || null,
+    updated_at: new Date().toISOString()
   };
-} | null> => {
-    const client = getSupabaseClient();
-    if (!client) return null;
+};
 
-    try {
-      const branches = existingBranches && existingBranches.length > 0
-        ? existingBranches
-        : (await fetchBranchesFromSupabase()) || [];
+const mapRowToPermanentPromoter = (row: any, branchById: Map<string, Branch>): PermanentPromoterSchedule => {
+  const branch = branchById.get(row.branch_id);
+  const resolvedStatus = (
+    row.status || (row.is_active === false ? 'paused' : 'active')
+  ) as PermanentPromoterSchedule['status'];
+  return {
+    id: String(row.id),
+    year: row.annual_contract_year ? Number(row.annual_contract_year) : 2026,
+    companyId: row.company_id ? String(row.company_id) : '',
+    companyName: String(row.company_name || ''),
+    branchId: String(row.branch_id),
+    branchName: row.branch_name || branch?.name || 'فرع طاي جروب',
+    promoterName: String(row.promoter_name || ''),
+    promoterPhone: String(row.promoter_phone || ''),
+    productLine: String(row.product_line || ''),
+    assignedDays: Array.isArray(row.assigned_days) ? row.assigned_days : [],
+    shiftHours: String(row.shift_hours || '10:00 ص - 06:00 م'),
+    monthlyTargetSales: Number(row.monthly_target_sales) || 0,
+    status: resolvedStatus,
+    lastAnnualUpdate: row.last_annual_update ? String(row.last_annual_update) : todayInCairo(),
+    notes: row.notes || undefined,
+    monthlyEvaluations:
+      row.monthly_evaluations && typeof row.monthly_evaluations === 'object' ? row.monthly_evaluations : {}
+  };
+};
 
-      const branchById = new Map<string, Branch>();
-      branches.forEach(b => branchById.set(b.id, b));
+export const upsertPermanentPromoterToSupabase = async (
+  prom: PermanentPromoterSchedule,
+  branches: Branch[]
+): Promise<boolean> => {
+  const client = getSupabaseClient();
+  if (!client) return false;
+  try {
+    const row = toPermanentPromoterRow(prom, branches);
+    if (!row) return false;
+    const { error } = await client.from('permanent_promoters').upsert([row], { onConflict: 'id' });
+    return !error;
+  } catch {
+    return false;
+  }
+};
 
-      const [
-        compRes,
-        slotsRes,
-        bookingsRes,
-        eventsRes,
-        promotersRes,
-        inspectionsRes,
-        checklistsRes,
-        reportsRes,
-        appMetaRes
-      ] = await Promise.all([
-        fetchAllTableRows(client, 'partner_companies', { column: 'created_at', ascending: false }),
-        fetchAllTableRows(client, 'ad_spaces_inventory', { column: 'created_at', ascending: false }),
-        fetchAllTableRows(client, 'space_bookings', { column: 'created_at', ascending: false }),
-        fetchAllTableRows(client, 'marketing_events', { column: 'created_at', ascending: false }),
-        fetchAllTableRows(client, 'event_promoters'),
-        fetchAllTableRows(client, 'pharmacy_inspections', { column: 'created_at', ascending: false }),
-        fetchAllTableRows(client, 'inspection_checklists'),
-        fetchAllTableRows(client, 'field_tasks_reports', { column: 'created_at', ascending: false }),
-        client.from('field_tasks_reports').select('*').eq('id', APP_STATE_META_UUID).maybeSingle()
-      ]);
+export const bulkUpsertPermanentPromotersToSupabase = async (
+  proms: PermanentPromoterSchedule[],
+  branches: Branch[]
+): Promise<number> => {
+  const client = getSupabaseClient();
+  if (!client || proms.length === 0) return 0;
+  const rows = proms.map(p => toPermanentPromoterRow(p, branches)).filter((r): r is NonNullable<typeof r> => Boolean(r));
+  let saved = 0;
+  for (const batch of chunkArray(rows, 200)) {
+    const { error } = await client.from('permanent_promoters').upsert(batch, { onConflict: 'id' });
+    if (!error) saved += batch.length;
+  }
+  return saved;
+};
 
-      const tableErrors = {
-        companies: Boolean(compRes.error),
-        branchSlots: Boolean(slotsRes.error),
-        bookings: Boolean(bookingsRes.error),
-        events: Boolean(eventsRes.error || promotersRes.error),
-        inspections: Boolean(inspectionsRes.error || checklistsRes.error),
-        fieldReports: Boolean(reportsRes.error),
-        appStateMeta: Boolean(appMetaRes.error)
-      };
+export const deletePermanentPromoterFromSupabase = async (promId: string): Promise<boolean> => {
+  const client = getSupabaseClient();
+  if (!client) return false;
+  try {
+    const targetId = isValidUuid(promId) ? promId : toDeterministicUuid(promId, '9');
+    const { error } = await client.from('permanent_promoters').delete().eq('id', targetId);
+    return !error;
+  } catch {
+    return false;
+  }
+};
 
-      const colors: PartnerCompany['logoColor'][] = ['emerald', 'blue', 'amber', 'purple', 'rose', 'orange'];
+const toPromoterAttendanceRow = (entry: PromoterAttendanceEntry, branches: Branch[]) => {
+  const branchUuid = resolveBranchUuid(entry.branchId, branches, entry.branchName);
+  if (!branchUuid) return null;
+  const eventUuid = entry.eventId
+    ? isValidUuid(entry.eventId)
+      ? entry.eventId
+      : toDeterministicUuid(entry.eventId, '4')
+    : null;
+  const userUuid = entry.userId && isValidUuid(entry.userId) ? entry.userId : null;
+  return {
+    id: isValidUuid(entry.id) ? entry.id : toDeterministicUuid(entry.id, 'e'),
+    user_id: userUuid,
+    promoter_name: String(entry.promoterName || '').slice(0, 128),
+    promoter_phone: String(entry.promoterPhone || '').slice(0, 32),
+    company_name: String(entry.companyName || '').slice(0, 128),
+    branch_id: branchUuid,
+    branch_name: String(entry.branchName || '').slice(0, 256),
+    event_id: eventUuid,
+    event_title: entry.eventTitle ? String(entry.eventTitle).slice(0, 256) : null,
+    attendance_date: entry.date || todayInCairo(),
+    check_in_time: String(entry.checkInTime || '').slice(0, 32),
+    check_out_time: entry.checkOutTime ? String(entry.checkOutTime).slice(0, 32) : null,
+    status: String(entry.status || 'present').slice(0, 32),
+    sales_achieved: Number(entry.salesAchieved) || 0,
+    notes: String(entry.notes || '')
+  };
+};
 
-      const companies: PartnerCompany[] = (compRes.data || []).map((row: any, idx: number) => {
-        const rawEmail = String(row.email || '').trim();
-        const parsedEmails = rawEmail
-          .split(/[,;|]+/)
-          .map(e => e.trim())
-          .filter(Boolean);
+const mapRowToPromoterAttendance = (row: any, branchById: Map<string, Branch>): PromoterAttendanceEntry => {
+  const branch = branchById.get(row.branch_id);
+  return {
+    id: String(row.id),
+    userId: row.user_id ? String(row.user_id) : 'promoter',
+    promoterName: String(row.promoter_name || ''),
+    promoterPhone: String(row.promoter_phone || ''),
+    companyName: String(row.company_name || ''),
+    branchId: String(row.branch_id),
+    branchName: row.branch_name || branch?.name || 'فرع طاي جروب',
+    eventId: row.event_id || undefined,
+    eventTitle: row.event_title || undefined,
+    date: String(row.attendance_date || todayInCairo()),
+    checkInTime: String(row.check_in_time || ''),
+    checkOutTime: row.check_out_time || undefined,
+    status: (row.status || 'present') as PromoterAttendanceEntry['status'],
+    salesAchieved: Number(row.sales_achieved) || 0,
+    notes: String(row.notes || '')
+  };
+};
+
+export const upsertPromoterAttendanceToSupabase = async (
+  entry: PromoterAttendanceEntry,
+  branches: Branch[]
+): Promise<boolean> => {
+  const client = getSupabaseClient();
+  if (!client) return false;
+  try {
+    const row = toPromoterAttendanceRow(entry, branches);
+    if (!row) return false;
+    const { error } = await client.from('promoter_attendance').upsert([row], { onConflict: 'id' });
+    return !error;
+  } catch {
+    return false;
+  }
+};
+
+export const bulkUpsertPromoterAttendanceToSupabase = async (
+  entries: PromoterAttendanceEntry[],
+  branches: Branch[]
+): Promise<number> => {
+  const client = getSupabaseClient();
+  if (!client || entries.length === 0) return 0;
+  const rows = entries.map(e => toPromoterAttendanceRow(e, branches)).filter((r): r is NonNullable<typeof r> => Boolean(r));
+  let saved = 0;
+  for (const batch of chunkArray(rows, 200)) {
+    const { error } = await client.from('promoter_attendance').upsert(batch, { onConflict: 'id' });
+    if (!error) saved += batch.length;
+  }
+  return saved;
+};
+
+// ============================================================================
+// التحميل المرحلي والمقيد بالصلاحيات (Role- & Screen-Scoped Paginated Loading)
+// ============================================================================
+
+export type DataSliceKey =
+  | 'branchSlots'
+  | 'bookings'
+  | 'events'
+  | 'inspections'
+  | 'fieldReports'
+  | 'permanentPromoters'
+  | 'promoterAttendance';
+
+export interface SlicePaginationInfo {
+  loaded: boolean;
+  loading: boolean;
+  page: number;
+  pageSize: number;
+  hasMore: boolean;
+  totalCount: number | null;
+}
+
+export const DEFAULT_SLICE_PAGE_SIZE = 100;
+
+export interface RoleScopedQueryOptions {
+  role?: SystemUser['role'];
+  branchId?: string;
+  promoterName?: string;
+  page?: number;
+  pageSize?: number;
+}
+
+const mapCompanyRows = (rows: any[]): PartnerCompany[] => {
+  const colors: PartnerCompany['logoColor'][] = ['emerald', 'blue', 'amber', 'purple', 'rose', 'orange'];
+  return (rows || []).map((row: any, idx: number) => {
+    const rawEmail = String(row.email || '').trim();
+    const parsedEmails = rawEmail
+      .split(/[,;|]+/)
+      .map(e => e.trim())
+      .filter(Boolean);
+    return {
+      id: row.id,
+      name: row.name || 'شركة شريكة',
+      brandCategory: row.brand_category || 'مستحضرات تجميل وعناية',
+      contactPerson: row.contact_person || 'مسؤول التعاقدات',
+      phone: row.phone || '',
+      email: parsedEmails[0] || rawEmail,
+      approvedEmails: parsedEmails,
+      activeContracts: 0,
+      logoColor: colors[idx % colors.length]
+    };
+  });
+};
+
+export const fetchPaginatedSliceFromSupabase = async <T = any>(
+  slice: DataSliceKey,
+  branches: Branch[],
+  companies: PartnerCompany[],
+  options: RoleScopedQueryOptions = {}
+): Promise<{
+  items: T[];
+  hasMore: boolean;
+  totalCount: number | null;
+  page: number;
+  pageSize: number;
+  error?: boolean;
+}> => {
+  const client = getSupabaseClient();
+  const page = Math.max(0, options.page ?? 0);
+  const pageSize = Math.max(10, options.pageSize ?? DEFAULT_SLICE_PAGE_SIZE);
+  const from = page * pageSize;
+  const to = from + pageSize - 1;
+
+  if (!client) {
+    return { items: [], hasMore: false, totalCount: null, page, pageSize, error: true };
+  }
+
+  const branchById = new Map<string, Branch>();
+  branches.forEach(b => branchById.set(b.id, b));
+  const companyById = new Map<string, PartnerCompany>();
+  companies.forEach(c => companyById.set(c.id, c));
+
+  const scopedBranchId =
+    (options.role === 'branch_user' || options.role === 'company_promoter') &&
+    options.branchId &&
+    isValidUuid(options.branchId)
+      ? options.branchId
+      : undefined;
+
+  try {
+    if (slice === 'branchSlots') {
+      let query = client
+        .from('ad_spaces_inventory')
+        .select('*', { count: 'exact' })
+        .order('created_at', { ascending: false })
+        .range(from, to);
+      if (scopedBranchId) query = query.eq('branch_id', scopedBranchId);
+      const { data, count, error } = await query;
+      if (error) return { items: [], hasMore: false, totalCount: null, page, pageSize, error: true };
+      const rows = data || [];
+      const items = rows.map(mapRowToBranchSlot) as unknown as T[];
+      const hasMore = count !== null ? from + rows.length < count : rows.length === pageSize;
+      return { items, hasMore, totalCount: count, page, pageSize };
+    }
+
+    if (slice === 'bookings') {
+      let query = client
+        .from('space_bookings')
+        .select('*', { count: 'exact' })
+        .order('created_at', { ascending: false })
+        .range(from, to);
+      if (scopedBranchId) query = query.eq('branch_id', scopedBranchId);
+      const { data, count, error } = await query;
+      if (error) return { items: [], hasMore: false, totalCount: null, page, pageSize, error: true };
+      const rows = data || [];
+      const items: SpaceBooking[] = rows.map((row: any) => {
+        const branch = branchById.get(row.branch_id);
+        const comp = companyById.get(row.company_id);
+        let bkExtra: any = {};
+        let cleanBkNotes = row.notes || undefined;
+        if (typeof row.notes === 'string' && row.notes.trim().startsWith('{')) {
+          try {
+            bkExtra = JSON.parse(row.notes);
+            cleanBkNotes = bkExtra.userNotes || undefined;
+          } catch {
+            cleanBkNotes = row.notes;
+          }
+        }
         return {
           id: row.id,
-          name: row.name || 'شركة شريكة',
-          brandCategory: row.brand_category || 'مستحضرات تجميل وعناية',
-          contactPerson: row.contact_person || 'مسؤول التعاقدات',
-          phone: row.phone || '',
-          email: parsedEmails[0] || rawEmail,
-          approvedEmails: parsedEmails,
-          activeContracts: 0,
-          logoColor: colors[idx % colors.length]
+          contractNumber: row.contract_number || 'TAY-REQ-2026',
+          companyId: row.company_id,
+          companyName: comp?.name || 'شركة متعاقدة',
+          branchId: row.branch_id,
+          branchName: branch?.name || 'فرع طاي جروب',
+          spaceId: row.space_id || '',
+          spaceType: row.space_type || 'واجهة زجاجية',
+          startDate: row.start_date,
+          endDate: row.end_date,
+          agreedPrice: Number(row.agreed_price) || 0,
+          status: (row.status || 'active') as SpaceBooking['status'],
+          bookingSource: (row.booking_source || 'marketing_office') as SpaceBooking['bookingSource'],
+          artworkUrl: row.artwork_url ? sanitizeMediaUrlForDb(row.artwork_url, '') || undefined : undefined,
+          notes: cleanBkNotes,
+          createdAt: row.created_at ? toCairoDateString(row.created_at) : todayInCairo(),
+          preliminaryApprovedBy: bkExtra.preliminaryApprovedBy,
+          preliminaryApprovedAt: bkExtra.preliminaryApprovedAt,
+          finalApprovedBy: bkExtra.finalApprovedBy,
+          finalApprovedAt: bkExtra.finalApprovedAt
         };
       });
+      const hasMore = count !== null ? from + rows.length < count : rows.length === pageSize;
+      return { items: items as unknown as T[], hasMore, totalCount: count, page, pageSize };
+    }
 
-      const companyById = new Map<string, PartnerCompany>();
-      companies.forEach(c => companyById.set(c.id, c));
+    if (slice === 'events') {
+      let query = client
+        .from('marketing_events')
+        .select('*', { count: 'exact' })
+        .order('created_at', { ascending: false })
+        .range(from, to);
+      if (scopedBranchId) query = query.eq('branch_id', scopedBranchId);
+      const { data, count, error } = await query;
+      if (error) return { items: [], hasMore: false, totalCount: null, page, pageSize, error: true };
+      const rows = data || [];
+      const eventIds = rows.map((r: any) => r.id).filter(Boolean);
+      const promoterRows: any[] = [];
+      for (const batchIds of chunkArray(eventIds, 150)) {
+        const { data: pData } = await client.from('event_promoters').select('*').in('event_id', batchIds);
+        if (pData) promoterRows.push(...pData);
+      }
+      const items = mapEventRowsToMarketingEvents(rows, promoterRows, branchById, companyById);
+      const hasMore = count !== null ? from + rows.length < count : rows.length === pageSize;
+      return { items: items as unknown as T[], hasMore, totalCount: count, page, pageSize };
+    }
 
-      // استخراج ميتاداتا المساحات المصورة (الصور الحية وتفاصيل التسكين) وميتاداتا النظام من field_tasks_reports
-      const slotMetaMap = new Map<string, Partial<BranchSpaceSlot>>();
-      let cloudPermanentPromoters: PermanentPromoterSchedule[] | null = null;
-      let cloudInspectionTemplates: InspectionTemplateItem[] | null = null;
-      let cloudAvailableClasses: string[] | null = null;
-      let cloudSpaceCategories: AdSpaceCategoryItem[] | null = null;
-      let cloudPromoterAttendanceLogs: PromoterAttendanceEntry[] | null = null;
-      let cloudBranchClassOverrides: Record<string, string> | null = null;
-      let cloudBranchEmailOverrides: Record<string, { branchEmail?: string; ownerEmail?: string; edaManagerEmail?: string }> | null = null;
-      const userReportRows: any[] = [];
-
-      const allReportRows = Array.isArray(reportsRes.data) ? [...reportsRes.data] : [];
-      if (appMetaRes.data && !allReportRows.some((x: any) => x?.id === appMetaRes.data.id)) {
-        allReportRows.push(appMetaRes.data);
+    if (slice === 'inspections') {
+      let query = client
+        .from('pharmacy_inspections')
+        .select('*', { count: 'exact' })
+        .order('inspection_date', { ascending: false })
+        .range(from, to);
+      if (scopedBranchId) query = query.eq('branch_id', scopedBranchId);
+      const { data, count, error } = await query;
+      if (error) return { items: [], hasMore: false, totalCount: null, page, pageSize, error: true };
+      const rows = data || [];
+      const inspIds = rows.map((r: any) => r.id).filter(Boolean);
+      const checklistRows: any[] = [];
+      for (const batchIds of chunkArray(inspIds, 150)) {
+        const { data: cData } = await client.from('inspection_checklists').select('*').in('inspection_id', batchIds);
+        if (cData) checklistRows.push(...cData);
       }
 
-      for (const r of allReportRows) {
-        if (r.title === SLOT_META_MARKER) {
-          try {
-            const parsed = r.notes ? JSON.parse(r.notes) : {};
-            const targetSlotId = r.assigned_staff || parsed.id;
-            if (targetSlotId) {
-              slotMetaMap.set(targetSlotId, {
-                ...parsed,
-                photoUrl: r.photo_url || parsed.photoUrl || 'facade'
-              });
-            }
-          } catch {
-            // تجاهل خطأ JSON
-          }
-        } else if (r.title === APP_STATE_META_MARKER || r.id === APP_STATE_META_UUID) {
-          try {
-            const parsed = r.notes ? JSON.parse(r.notes) : {};
-            if (Array.isArray(parsed.permanentPromoters)) {
-              cloudPermanentPromoters = parsed.permanentPromoters;
-            }
-            if (Array.isArray(parsed.inspectionTemplates) && parsed.inspectionTemplates.length > 0) {
-              cloudInspectionTemplates = parsed.inspectionTemplates;
-            }
-            if (Array.isArray(parsed.availableClasses) && parsed.availableClasses.length > 0) {
-              cloudAvailableClasses = parsed.availableClasses;
-            }
-            if (Array.isArray(parsed.spaceCategories)) {
-              cloudSpaceCategories = parsed.spaceCategories;
-            }
-            if (Array.isArray(parsed.promoterAttendanceLogs)) {
-              cloudPromoterAttendanceLogs = parsed.promoterAttendanceLogs;
-            }
-            if (parsed.branchClassOverrides && typeof parsed.branchClassOverrides === 'object') {
-              cloudBranchClassOverrides = parsed.branchClassOverrides;
-            }
-            if (parsed.branchEmailOverrides && typeof parsed.branchEmailOverrides === 'object') {
-              cloudBranchEmailOverrides = parsed.branchEmailOverrides;
-            }
-          } catch {
-            // تجاهل خطأ JSON
-          }
-        } else {
-          userReportRows.push(r);
-        }
+      const checklistByInspection = new Map<string, any[]>();
+      for (const chk of checklistRows) {
+        const list = checklistByInspection.get(chk.inspection_id) || [];
+        const cat = chk.category || 'tools';
+        const catTitle =
+          cat === 'tools'
+            ? 'الأدوات والتجهيزات الصيدلية'
+            : cat === 'dispensing_instructions'
+            ? 'تعليمات وضوابط صرف بعض الأدوية'
+            : 'اشتراطات هيئة الدواء المصرية';
+        list.push({
+          id: chk.id,
+          category: cat,
+          categoryTitle: catTitle,
+          itemDescription: chk.item_description || '',
+          isCompliant: Boolean(chk.is_compliant),
+          isMandatory: Boolean(chk.is_mandatory),
+          notes: chk.notes || undefined,
+          photoUrl: chk.photo_url ? sanitizeMediaUrlForDb(chk.photo_url, '') || undefined : undefined
+        });
+        checklistByInspection.set(chk.inspection_id, list);
       }
 
-      const branchSlots: BranchSpaceSlot[] = (slotsRes.data || []).map((row: any) => {
-        const meta = slotMetaMap.get(row.id) || {};
-        const cat = (row.space_category || meta.slotType || 'واجهة زجاجية') as BranchSpaceSlot['slotType'];
-        const defaultPhoto = cat === 'واجهة زجاجية' || cat === 'شاشة ضوئية' ? 'facade' : 'shelf';
+      const items: PharmacyInspection[] = rows.map((row: any) => {
+        const branch = branchById.get(row.branch_id);
         return {
           id: row.id,
           branchId: row.branch_id,
-          slotType: cat,
-          slotNumberOrName: meta.slotNumberOrName || row.code_name || 'مساحة إعلانية',
-          photoUrl: meta.photoUrl || defaultPhoto,
-          photos: Array.isArray(meta.photos) ? meta.photos : undefined,
-          dimensions: row.dimensions || meta.dimensions || '4.0م × 2.5م',
-          monthlyPrice: Number(row.monthly_base_price) || Number(meta.monthlyPrice) || 15000,
-          status: (row.current_status || meta.status || 'vacant') as BranchSpaceSlot['status'],
-          assignedBookingId: meta.assignedBookingId,
-          assignedCompanyName: meta.assignedCompanyName,
-          assignedContractNumber: meta.assignedContractNumber,
-          assignedStartDate: meta.assignedStartDate,
-          assignedEndDate: meta.assignedEndDate,
-          assignedArtworkUrl: meta.assignedArtworkUrl,
-          lastUpdated: meta.lastUpdated || (row.created_at ? String(row.created_at).split('T')[0] : new Date().toISOString().split('T')[0]),
-          notes: meta.notes
+          branchName: branch?.name || 'فرع طاي جروب',
+          branchCode: branch?.code || 'TAY-000',
+          auditorName: row.auditor_name || 'مفتش صيدلي',
+          inspectionDate: row.inspection_date,
+          inspectionType: (row.inspection_type || 'دوري شهري') as PharmacyInspection['inspectionType'],
+          totalItems: Number(row.total_items) || 12,
+          compliantItems: Number(row.compliant_items) || 12,
+          scorePercentage: Number(row.score_percentage) || 100,
+          status: (row.status || 'compliant') as PharmacyInspection['status'],
+          summaryNotes: row.summary_notes || '',
+          items: checklistByInspection.get(row.id) || []
         };
       });
-
-    const bookings: SpaceBooking[] = (bookingsRes.data || []).map((row: any) => {
-      const branch = branchById.get(row.branch_id);
-      const comp = companyById.get(row.company_id);
-      let bkExtra: any = {};
-      let cleanBkNotes = row.notes || undefined;
-      if (typeof row.notes === 'string' && row.notes.trim().startsWith('{')) {
-        try {
-          bkExtra = JSON.parse(row.notes);
-          cleanBkNotes = bkExtra.userNotes || undefined;
-        } catch {
-          cleanBkNotes = row.notes;
-        }
-      }
-      return {
-        id: row.id,
-        contractNumber: row.contract_number || 'TAY-REQ-2026',
-        companyId: row.company_id,
-        companyName: comp?.name || 'شركة متعاقدة',
-        branchId: row.branch_id,
-        branchName: branch?.name || 'فرع طاي جروب',
-        spaceId: row.space_id || '',
-        spaceType: row.space_type || 'واجهة زجاجية',
-        startDate: row.start_date,
-        endDate: row.end_date,
-        agreedPrice: Number(row.agreed_price) || 0,
-        status: (row.status || 'active') as SpaceBooking['status'],
-        bookingSource: (row.booking_source || 'marketing_office') as SpaceBooking['bookingSource'],
-        artworkUrl: row.artwork_url || undefined,
-        notes: cleanBkNotes,
-        createdAt: row.created_at ? String(row.created_at).split('T')[0] : new Date().toISOString().split('T')[0],
-        preliminaryApprovedBy: bkExtra.preliminaryApprovedBy,
-        preliminaryApprovedAt: bkExtra.preliminaryApprovedAt,
-        finalApprovedBy: bkExtra.finalApprovedBy,
-        finalApprovedAt: bkExtra.finalApprovedAt
-      };
-    });
-
-    const events: MarketingEvent[] = mapEventRowsToMarketingEvents(
-      eventsRes.data || [],
-      promotersRes.data || [],
-      branchById,
-      companyById
-    );
-
-    const checklistByInspection = new Map<string, any[]>();
-    for (const chk of (checklistsRes.data || [])) {
-      const list = checklistByInspection.get(chk.inspection_id) || [];
-      const cat = chk.category || 'tools';
-      const catTitle =
-        cat === 'tools'
-          ? 'الأدوات والتجهيزات الصيدلية'
-          : cat === 'dispensing_instructions'
-            ? 'تعليمات وضوابط صرف بعض الأدوية'
-            : 'اشتراطات هيئة الدواء المصرية';
-      list.push({
-        id: chk.id,
-        category: cat,
-        categoryTitle: catTitle,
-        itemDescription: chk.item_description || '',
-        isCompliant: Boolean(chk.is_compliant),
-        isMandatory: Boolean(chk.is_mandatory),
-        notes: chk.notes || undefined,
-        photoUrl: chk.photo_url || undefined
-      });
-      checklistByInspection.set(chk.inspection_id, list);
+      const hasMore = count !== null ? from + rows.length < count : rows.length === pageSize;
+      return { items: items as unknown as T[], hasMore, totalCount: count, page, pageSize };
     }
 
-    const inspections: PharmacyInspection[] = (inspectionsRes.data || []).map((row: any) => {
-      const branch = branchById.get(row.branch_id);
-      return {
-        id: row.id,
-        branchId: row.branch_id,
-        branchName: branch?.name || 'فرع طاي جروب',
-        branchCode: branch?.code || 'TAY-000',
-        auditorName: row.auditor_name || 'مفتش صيدلي',
-        inspectionDate: row.inspection_date,
-        inspectionType: (row.inspection_type || 'دوري شهري') as PharmacyInspection['inspectionType'],
-        totalItems: Number(row.total_items) || 12,
-        compliantItems: Number(row.compliant_items) || 12,
-        scorePercentage: Number(row.score_percentage) || 100,
-        status: (row.status || 'compliant') as PharmacyInspection['status'],
-        summaryNotes: row.summary_notes || '',
-        items: checklistByInspection.get(row.id) || []
-      };
-    });
+    if (slice === 'fieldReports') {
+      let query = client
+        .from('field_tasks_reports')
+        .select('*', { count: 'exact' })
+        .order('created_at', { ascending: false })
+        .range(from, to);
+      if (scopedBranchId) query = query.eq('branch_id', scopedBranchId);
+      const { data, count, error } = await query;
+      if (error) return { items: [], hasMore: false, totalCount: null, page, pageSize, error: true };
+      const rows = data || [];
+      const items: FieldTaskReport[] = rows.map((row: any) => {
+        const branch = branchById.get(row.branch_id);
+        return {
+          id: row.id,
+          branchId: row.branch_id,
+          branchName: branch?.name || 'فرع طاي جروب',
+          title: row.title || 'تقرير توثيق ميداني',
+          category: (row.category || 'تجهيز أرفف') as FieldTaskReport['category'],
+          assignedStaff: row.assigned_staff || 'مسؤول الفرع',
+          timestamp: row.timestamp || 'تحديث سحابي',
+          photoUrl: sanitizeMediaUrlForDb(row.photo_url, 'facade') || 'facade',
+          status: (row.status || 'verified') as FieldTaskReport['status'],
+          companyName: row.company_name || undefined,
+          notes: row.notes || undefined
+        };
+      });
+      const hasMore = count !== null ? from + rows.length < count : rows.length === pageSize;
+      return { items: items as unknown as T[], hasMore, totalCount: count, page, pageSize };
+    }
 
-    const fieldReports: FieldTaskReport[] = userReportRows.map((row: any) => {
-      const branch = branchById.get(row.branch_id);
-      return {
-        id: row.id,
-        branchId: row.branch_id,
-        branchName: branch?.name || 'فرع طاي جروب',
-        title: row.title || 'تقرير توثيق ميداني',
-        category: (row.category || 'تجهيز أرفف') as FieldTaskReport['category'],
-        assignedStaff: row.assigned_staff || 'مسؤول الفرع',
-        timestamp: row.timestamp || 'تحديث سحابي',
-        photoUrl: row.photo_url || 'facade',
-        status: (row.status || 'verified') as FieldTaskReport['status'],
-        companyName: row.company_name || undefined,
-        notes: row.notes || undefined
-      };
-    });
+    if (slice === 'permanentPromoters') {
+      let query = client
+        .from('permanent_promoters')
+        .select('*', { count: 'exact' })
+        .order('created_at', { ascending: false })
+        .range(from, to);
+      if (scopedBranchId) query = query.eq('branch_id', scopedBranchId);
+      if (options.role === 'company_promoter' && options.promoterName) {
+        query = query.ilike('promoter_name', `%${options.promoterName.trim()}%`);
+      }
+      const { data, count, error } = await query;
+      if (error) return { items: [], hasMore: false, totalCount: null, page, pageSize, error: true };
+      const rows = data || [];
+      const items = rows.map((r: any) => mapRowToPermanentPromoter(r, branchById)) as unknown as T[];
+      const hasMore = count !== null ? from + rows.length < count : rows.length === pageSize;
+      return { items, hasMore, totalCount: count, page, pageSize };
+    }
+
+    if (slice === 'promoterAttendance') {
+      let query = client
+        .from('promoter_attendance')
+        .select('*', { count: 'exact' })
+        .order('attendance_date', { ascending: false })
+        .order('created_at', { ascending: false })
+        .range(from, to);
+      if (scopedBranchId) query = query.eq('branch_id', scopedBranchId);
+      if (options.role === 'company_promoter' && options.promoterName) {
+        query = query.ilike('promoter_name', `%${options.promoterName.trim()}%`);
+      }
+      const { data, count, error } = await query;
+      if (error) return { items: [], hasMore: false, totalCount: null, page, pageSize, error: true };
+      const rows = data || [];
+      const items = rows.map((r: any) => mapRowToPromoterAttendance(r, branchById)) as unknown as T[];
+      const hasMore = count !== null ? from + rows.length < count : rows.length === pageSize;
+      return { items, hasMore, totalCount: count, page, pageSize };
+    }
+
+    return { items: [], hasMore: false, totalCount: 0, page, pageSize };
+  } catch (err) {
+    console.warn(`[TayGroup] Slice fetch error (${slice}):`, err);
+    return { items: [], hasMore: false, totalCount: null, page, pageSize, error: true };
+  }
+};
+
+export const fetchBootstrapLookupsFromSupabase = async (
+  existingBranches?: Branch[],
+  role?: SystemUser['role']
+): Promise<{
+  branches: Branch[] | null;
+  companies: PartnerCompany[];
+  spaceCategories: AdSpaceCategoryItem[] | null;
+  inspectionTemplates: InspectionTemplateItem[] | null;
+  availableClasses: string[] | null;
+} | null> => {
+  const client = getSupabaseClient();
+  if (!client) return null;
+
+  try {
+    const branches = existingBranches && existingBranches.length > 0
+      ? existingBranches
+      : (await fetchBranchesFromSupabase()) || [];
+
+    const shouldLoadFullCompanies = role !== 'company_promoter';
+    const shouldLoadTemplates = role !== 'company_promoter';
+
+    const [compRes, catsRes, tplsRes, classesSettingRes] = await Promise.all([
+      shouldLoadFullCompanies
+        ? client.from('partner_companies').select('*').order('created_at', { ascending: false }).range(0, 499)
+        : Promise.resolve({ data: [], error: null }),
+      client.from('space_categories').select('*').order('sort_order', { ascending: true }).range(0, 99),
+      shouldLoadTemplates
+        ? client.from('inspection_templates').select('*').order('display_order', { ascending: true }).range(0, 199)
+        : Promise.resolve({ data: [], error: null }),
+      client.from('app_settings').select('value').eq('key', 'available_classes').maybeSingle()
+    ]);
+
+    const companies = !compRes.error && Array.isArray(compRes.data) ? mapCompanyRows(compRes.data) : [];
+    const spaceCategories =
+      !catsRes.error && Array.isArray(catsRes.data) && catsRes.data.length > 0
+        ? catsRes.data.map(mapRowToSpaceCategory)
+        : null;
+    const inspectionTemplates =
+      !tplsRes.error && Array.isArray(tplsRes.data) && tplsRes.data.length > 0
+        ? tplsRes.data.map(mapRowToInspectionTemplate)
+        : null;
+    const availableClasses =
+      !classesSettingRes.error && Array.isArray((classesSettingRes.data as any)?.value)
+        ? ((classesSettingRes.data as any).value as string[])
+        : null;
 
     return {
       branches,
       companies,
-      branchSlots,
-      bookings,
-      events,
-      permanentPromoters: cloudPermanentPromoters,
-      inspections,
-      fieldReports,
-      inspectionTemplates: cloudInspectionTemplates,
-      availableClasses: cloudAvailableClasses,
-      spaceCategories: cloudSpaceCategories,
-      systemUsers: null,
-      promoterAttendanceLogs: cloudPromoterAttendanceLogs,
-      branchClassOverrides: cloudBranchClassOverrides,
-      branchEmailOverrides: cloudBranchEmailOverrides,
-      tableErrors
+      spaceCategories,
+      inspectionTemplates,
+      availableClasses
     };
   } catch (err) {
-    console.warn('Error fetching all entities from Supabase:', err);
+    console.warn('[TayGroup] fetchBootstrapLookupsFromSupabase error:', err);
     return null;
   }
 };
 
 /**
- * مزامنة شاملة لكافة جداول المنظومة الـ 9 إلى قاعدة بيانات Supabase دفعة واحدة
+ * مزامنة شاملة لكافة جداول المنظومة دفعة واحدة باستخدام Bulk Upserts بدون طلب لكل سجل
  */
 export const syncAllEntitiesToSupabase = async (payload: {
   branches: Branch[];
@@ -2293,78 +2849,52 @@ export const syncAllEntitiesToSupabase = async (payload: {
   };
 
   try {
-    // 1. رفع وتحديث الفروع الـ 75
     const brUpload = await bulkUploadBranchesToSupabase(payload.branches);
     if (brUpload.success) counts.branches = brUpload.count;
 
-    // جلب الفروع المحدثة بمعرفات UUID الحقيقية من السحابة لربط المفاتيح الأجنبية بدقة
     const cloudBranches = (await fetchBranchesFromSupabase()) || payload.branches;
 
-    // 2. رفع الشركات الراعية
-    for (const comp of payload.companies) {
-      const ok = await upsertCompanyToSupabase(comp);
-      if (ok) counts.companies++;
-    }
+    counts.companies = await bulkUpsertCompaniesToSupabase(payload.companies);
+    counts.slots = await bulkUpsertBranchSlotsToSupabase(payload.branchSlots, cloudBranches);
+    counts.bookings = await bulkUpsertBookingsToSupabase(payload.bookings, cloudBranches, payload.companies);
+    counts.events = await bulkUpsertEventsToSupabase(payload.events, cloudBranches, payload.companies);
+    counts.inspections = await bulkUpsertInspectionsToSupabase(payload.inspections, cloudBranches);
+    counts.reports = await bulkUpsertFieldReportsToSupabase(payload.fieldReports, cloudBranches);
 
-    // 3. رفع المساحات الإعلانية المصورة + صورها الحية
-    for (const slot of payload.branchSlots) {
-      const ok = await upsertBranchSlotToSupabase(slot, cloudBranches);
-      if (ok) counts.slots++;
-    }
-
-    // 4. رفع العقود والحجوزات
-    for (const bk of payload.bookings) {
-      const ok = await upsertBookingToSupabase(bk, cloudBranches, payload.companies);
-      if (ok) counts.bookings++;
-    }
-
-    // 5. رفع الفعاليات الترويجية والبروموترز
-    for (const ev of payload.events) {
-      const ok = await upsertEventToSupabase(ev, cloudBranches, payload.companies);
-      if (ok) counts.events++;
-    }
-
-    // 6. رفع تقارير التفتيش الصيدلي وقوائم التدقيق
-    for (const insp of payload.inspections) {
-      const ok = await upsertInspectionToSupabase(insp, cloudBranches);
-      if (ok) counts.inspections++;
-    }
-
-    // 7. رفع تقارير التوثيق الميداني بالصور
-    for (const rep of payload.fieldReports) {
-      const ok = await upsertFieldReportToSupabase(rep, cloudBranches);
-      if (ok) counts.reports++;
-    }
-
-  // 8. حفظ جداول البروموتر الدائم وقوالب التفتيش المخصصة والكلاسات والكاتجري (بدون بيانات المستخدمين)
-    await upsertExtendedAppStateToSupabase(
-      cloudBranches,
-      payload.permanentPromoters || [],
-      payload.inspectionTemplates || [],
-      payload.availableClasses,
-      payload.spaceCategories,
-      undefined,
-      payload.promoterAttendanceLogs
-    );
+    await Promise.all([
+      payload.spaceCategories && payload.spaceCategories.length > 0
+        ? bulkUpsertSpaceCategoriesToSupabase(payload.spaceCategories)
+        : Promise.resolve(true),
+      payload.inspectionTemplates && payload.inspectionTemplates.length > 0
+        ? bulkUpsertInspectionTemplatesToSupabase(payload.inspectionTemplates)
+        : Promise.resolve(true),
+      payload.availableClasses && payload.availableClasses.length > 0
+        ? upsertAvailableClassesSettingToSupabase(payload.availableClasses)
+        : Promise.resolve(true),
+      payload.permanentPromoters && payload.permanentPromoters.length > 0
+        ? bulkUpsertPermanentPromotersToSupabase(payload.permanentPromoters, cloudBranches)
+        : Promise.resolve(0),
+      payload.promoterAttendanceLogs && payload.promoterAttendanceLogs.length > 0
+        ? bulkUpsertPromoterAttendanceToSupabase(payload.promoterAttendanceLogs, cloudBranches)
+        : Promise.resolve(0)
+    ]);
 
     return {
       success: true,
-      message: `تم حفظ ومزامنة كافة البيانات والصور بنجاح في Supabase (${counts.branches} فرع، ${counts.slots} مساحات مصورة، ${counts.bookings} عقود، ${counts.events} فعاليات، ${counts.inspections} تفتيش، ${counts.reports} تقارير)!`,
+      message: `تم حفظ ومزامنة كافة البيانات بنجاح (${counts.branches} فرع، ${counts.slots} مساحات مصورة، ${counts.bookings} عقود، ${counts.events} فعاليات، ${counts.inspections} تفتيش، ${counts.reports} تقارير)!`,
       counts
     };
   } catch (err: any) {
     return {
       success: false,
-      message: err?.message || 'حدث خطأ أثناء المزامنة الشاملة',
+      message: toFriendlyUserError(err, 'حدث خطأ أثناء المزامنة الشاملة'),
       counts
     };
   }
 };
 
 /**
- * مسح كافة البيانات المؤقتة/التشغيلية (الشركات، المساحات المصورة، الحجوزات، الفعاليات، التفتيش، التقارير،
- * جداول البروموتر الدائم، وسجلات حضور البروموتر) من Supabase مع الحفاظ على شبكة الفروع الـ 75 وقوالب التفتيش
- * والأسعار.
+ * مسح كافة البيانات التشغيلية من الجداول الحقيقية مع الحفاظ على شبكة الفروع وقوالب التفتيش وفئات المساحات
  */
 export const clearTransactionalDataFromSupabase = async (payload: {
   branches: Branch[];
@@ -2379,40 +2909,33 @@ export const clearTransactionalDataFromSupabase = async (payload: {
   }
 
   try {
-    const deleteAllFromTable = async (table: string, excludeId?: string) => {
-      let query = client.from(table).delete();
-      if (excludeId) {
-        query = query.neq('id', excludeId);
-      } else {
-        query = query.neq('id', '00000000-0000-0000-0000-000000000000');
-      }
-      const { error } = await query;
+    const deleteAllFromTable = async (table: string) => {
+      const { error } = await client
+        .from(table)
+        .delete()
+        .neq('id', '00000000-0000-0000-0000-000000000000');
       if (error) {
         console.warn('[TayGroup Clear Error]', table, error);
         throw new Error(table);
       }
     };
 
-    // الترتيب يحترم مفاتيح الربط الخارجية (الأبناء أولاً ثم الآباء)
+    await deleteAllFromTable('promoter_attendance');
+    await deleteAllFromTable('permanent_promoters');
     await deleteAllFromTable('event_promoters');
     await deleteAllFromTable('marketing_events');
     await deleteAllFromTable('space_bookings');
     await deleteAllFromTable('ad_spaces_inventory');
     await deleteAllFromTable('inspection_checklists');
     await deleteAllFromTable('pharmacy_inspections');
-    await deleteAllFromTable('field_tasks_reports', APP_STATE_META_UUID);
+    await deleteAllFromTable('field_tasks_reports');
     await deleteAllFromTable('partner_companies');
 
-    // تحديث سجل الميتاداتا المركزي لتصفير البروموتر الدائم وسجلات الحضور دون أي بيانات مستخدمين
-    await upsertExtendedAppStateToSupabase(
-      payload.branches,
-      [],
-      payload.inspectionTemplates,
-      payload.availableClasses,
-      payload.spaceCategories,
-      undefined,
-      []
-    );
+    await Promise.all([
+      bulkUpsertSpaceCategoriesToSupabase(payload.spaceCategories),
+      bulkUpsertInspectionTemplatesToSupabase(payload.inspectionTemplates),
+      upsertAvailableClassesSettingToSupabase(payload.availableClasses)
+    ]);
 
     return { success: true };
   } catch (err: any) {
@@ -2422,6 +2945,7 @@ export const clearTransactionalDataFromSupabase = async (payload: {
     };
   }
 };
+
 
 export const initBranchesViaSupabase = async (): Promise<{
   success: boolean;
@@ -2862,7 +3386,7 @@ export const mapRowToSystemUser = (row: any): SystemUser => {
     companyName: row.company_name ? String(row.company_name) : undefined,
     promoterName: row.promoter_name ? String(row.promoter_name) : undefined,
     permissions: mergedPermissions,
-    createdAt: row.created_at ? String(row.created_at).split('T')[0] : new Date().toISOString().split('T')[0],
+    createdAt: row.created_at ? toCairoDateString(row.created_at) : todayInCairo(),
     lastLoginAt: row.last_login_at ? String(row.last_login_at) : undefined,
     notes: row.notes ? String(row.notes) : undefined
   };

@@ -3,6 +3,7 @@ import { useApp } from '../context/AppContext';
 import { Branch, Governorate, BranchClass } from '../types';
 import { BranchSpaceVisualizer } from './BranchSpaceVisualizer';
 import { PhotoRenderer } from './PhotoRenderer';
+import { isPendingMediaRef } from '../lib/offlineMediaQueue';
 import { 
   Store, 
   Search, 
@@ -1018,7 +1019,7 @@ GRANT EXECUTE ON FUNCTION public.init_branches_table() TO anon, authenticated, s
     () =>
       myBranch
         ? fieldReports.filter(
-            r => r.branchId === myBranch.id && r.photoUrl && (r.photoUrl.startsWith('http') || r.photoUrl.startsWith('data:image'))
+            r => r.branchId === myBranch.id && r.photoUrl && (r.photoUrl.startsWith('http') || isPendingMediaRef(r.photoUrl))
           )
         : [],
     [fieldReports, myBranch]
@@ -1054,13 +1055,13 @@ GRANT EXECUTE ON FUNCTION public.init_branches_table() TO anon, authenticated, s
     const file = e.target.files?.[0];
     if (!file) return;
     setSelectedPhotoFile(file);
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setPhotoPreviewUrl(reader.result);
+    const objectUrl = URL.createObjectURL(file);
+    setPhotoPreviewUrl(prev => {
+      if (prev && prev.startsWith('blob:')) {
+        try { URL.revokeObjectURL(prev); } catch { /* ignore */ }
       }
-    };
-    reader.readAsDataURL(file);
+      return objectUrl;
+    });
   };
 
   const handleBranchPhotoFormSubmit = async (e: React.FormEvent) => {

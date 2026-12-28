@@ -9,9 +9,16 @@ import {
   Eye,
   ImageOff,
   Pencil,
-  Maximize2
+  Maximize2,
+  Cloud
 } from 'lucide-react';
 import { PhotoEditorModal } from './PhotoEditorModal';
+import {
+  isPendingMediaRef,
+  getCachedPendingObjectUrl,
+  resolvePendingMediaFromIndexedDb,
+  subscribeOfflineMediaFlushed
+} from '../lib/offlineMediaQueue';
 
 interface PhotoRendererProps {
   photoKey: string;
@@ -20,7 +27,8 @@ interface PhotoRendererProps {
   className?: string;
   galleryPhotos?: string[];
   enableEditor?: boolean;
-  onSaveEditedPhoto?: (editedDataUrl: string) => void;
+  uploadFolder?: 'slots' | 'reports' | 'inspections' | 'artworks' | 'general';
+  onSaveEditedPhoto?: (savedUrl: string) => void;
 }
 
 export const PhotoRenderer: React.FC<PhotoRendererProps> = ({
@@ -30,9 +38,13 @@ export const PhotoRenderer: React.FC<PhotoRendererProps> = ({
   className = 'w-full h-48',
   galleryPhotos = [],
   enableEditor = true,
+  uploadFolder = 'general',
   onSaveEditedPhoto
 }) => {
   const [localPhotoUrl, setLocalPhotoUrl] = useState<string>(photoKey);
+  const [resolvedUrl, setResolvedUrl] = useState<string>(() =>
+    isPendingMediaRef(photoKey) ? getCachedPendingObjectUrl(photoKey) || '' : photoKey
+  );
   const [editorState, setEditorState] = useState<{ open: boolean; mode: 'view' | 'edit' }>({
     open: false,
     mode: 'view'
@@ -41,6 +53,35 @@ export const PhotoRenderer: React.FC<PhotoRendererProps> = ({
   useEffect(() => {
     setLocalPhotoUrl(photoKey);
   }, [photoKey]);
+
+  useEffect(() => {
+    let active = true;
+    if (!localPhotoUrl) {
+      setResolvedUrl('');
+      return;
+    }
+    if (isPendingMediaRef(localPhotoUrl)) {
+      const cached = getCachedPendingObjectUrl(localPhotoUrl);
+      if (cached) setResolvedUrl(cached);
+      resolvePendingMediaFromIndexedDb(localPhotoUrl).then((objUrl) => {
+        if (active && objUrl) setResolvedUrl(objUrl);
+      });
+    } else {
+      setResolvedUrl(localPhotoUrl);
+    }
+    return () => {
+      active = false;
+    };
+  }, [localPhotoUrl]);
+
+  useEffect(() => {
+    return subscribeOfflineMediaFlushed((pendingRef, cloudUrl) => {
+      if (localPhotoUrl === pendingRef) {
+        setLocalPhotoUrl(cloudUrl);
+        setResolvedUrl(cloudUrl);
+      }
+    });
+  }, [localPhotoUrl]);
 
   const isCompactThumb =
     className.includes('w-10') ||
@@ -118,6 +159,7 @@ export const PhotoRenderer: React.FC<PhotoRendererProps> = ({
         title={title}
         category={category}
         galleryPhotos={galleryPhotos}
+        uploadFolder={uploadFolder}
         initialMode={editorState.mode}
         onClose={() => setEditorState(prev => ({ ...prev, open: false }))}
         onSave={handleSaveEdited}
@@ -160,23 +202,30 @@ export const PhotoRenderer: React.FC<PhotoRendererProps> = ({
     );
   }
 
-  // إذا كانت الصورة data:image أو URL حقيقي
+  // إذا كانت الصورة URL حقيقي أو صورة محفوظة مؤقتاً في IndexedDB
   if (
-    localPhotoUrl &&
-    (localPhotoUrl.startsWith('data:image') ||
-      localPhotoUrl.startsWith('http') ||
-      localPhotoUrl.startsWith('/'))
+    resolvedUrl &&
+    (resolvedUrl.startsWith('blob:') ||
+      resolvedUrl.startsWith('data:image') ||
+      resolvedUrl.startsWith('http') ||
+      resolvedUrl.startsWith('/'))
   ) {
     return (
       <>
         <div className={`group/photo relative overflow-hidden rounded-xl bg-slate-950 ${className}`}>
           <img
-            src={localPhotoUrl}
+            src={resolvedUrl}
             alt={title}
             referrerPolicy="no-referrer"
             className="w-full h-full object-cover transition-transform duration-300 group-hover/photo:scale-103"
           />
           <div className="absolute inset-0 bg-gradient-to-t from-black/60 via-transparent to-transparent opacity-60 pointer-events-none" />
+          {isPendingMediaRef(localPhotoUrl) && !isCompactThumb && (
+            <div className="absolute top-2 left-2 z-10 px-2 py-0.5 bg-amber-600/90 text-white text-[10px] rounded-md font-bold flex items-center gap-1 shadow-xs">
+              <Cloud className="w-3 h-3" />
+              <span>محفوظة مؤقتاً للرفع</span>
+            </div>
+          )}
           {category && !isCompactThumb && (
             <div className="absolute bottom-2 right-2 z-10 px-2.5 py-1 bg-black/75 backdrop-blur-sm text-amber-200 text-[11px] rounded-lg font-bold border border-amber-500/30 max-w-[55%] truncate">
               {category}

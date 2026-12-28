@@ -1,5 +1,6 @@
 import React, { useState, useMemo } from 'react';
 import { useApp } from '../context/AppContext';
+import { todayInCairo } from '../lib/dateUtils';
 import {
   UserCheck,
   CheckCircle2,
@@ -17,6 +18,8 @@ export const PromoterAttendanceView: React.FC = () => {
     promoterAttendanceLogs,
     recordPromoterCheckIn,
     recordPromoterCheckOut,
+    slicePagination,
+    loadMoreSlice,
     logout
   } = useApp();
 
@@ -55,7 +58,7 @@ export const PromoterAttendanceView: React.FC = () => {
     );
   }, [promoterAttendanceLogs, currentUser, isPromoterAccount]);
 
-  const todayStr = new Date().toISOString().split('T')[0];
+  const todayStr = todayInCairo();
   const activeTodayLog = useMemo(
     () => myLogs.find(l => l.date === todayStr && l.status === 'present'),
     [myLogs, todayStr]
@@ -248,6 +251,18 @@ export const PromoterAttendanceView: React.FC = () => {
               </div>
             ))}
           </div>
+          {slicePagination.promoterAttendance?.hasMore && (
+            <div className="pt-2 flex justify-center">
+              <button
+                type="button"
+                disabled={slicePagination.promoterAttendance.loading}
+                onClick={() => loadMoreSlice('promoterAttendance')}
+                className="px-4 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-700 text-xs font-bold cursor-pointer transition-colors"
+              >
+                {slicePagination.promoterAttendance.loading ? 'جاري التحميل...' : 'تحميل المزيد من سجلات الحضور'}
+              </button>
+            </div>
+          )}
         </div>
       )}
     </div>

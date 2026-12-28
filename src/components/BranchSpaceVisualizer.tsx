@@ -4,6 +4,8 @@ import { BranchSpaceSlot, AdSpaceCategoryItem } from '../types';
 import { PhotoRenderer } from './PhotoRenderer';
 import { PhotoEditorModal } from './PhotoEditorModal';
 import { extractBranchCodeFromId } from '../lib/supabase';
+import { todayInCairo, addMonthsInCairo } from '../lib/dateUtils';
+import { isPendingMediaRef } from '../lib/offlineMediaQueue';
 import { 
   Camera, 
   Upload, 
@@ -156,12 +158,8 @@ export const BranchSpaceVisualizer: React.FC<BranchSpaceVisualizerProps> = ({
   // حقول التسكين الفوري الجديد
   const [instantCompanyId, setInstantCompanyId] = useState(companies[0]?.id || '__new__');
   const [instantCustomCompanyName, setInstantCustomCompanyName] = useState('');
-  const [instantStartDate, setInstantStartDate] = useState(new Date().toISOString().split('T')[0]);
-  const [instantEndDate, setInstantEndDate] = useState(() => {
-    const d = new Date();
-    d.setMonth(d.getMonth() + 1);
-    return d.toISOString().split('T')[0];
-  });
+  const [instantStartDate, setInstantStartDate] = useState(todayInCairo());
+  const [instantEndDate, setInstantEndDate] = useState(() => addMonthsInCairo(todayInCairo(), 1));
   const [instantPrice, setInstantPrice] = useState(25000);
   const [instantNotes, setInstantNotes] = useState('');
 
@@ -285,7 +283,7 @@ export const BranchSpaceVisualizer: React.FC<BranchSpaceVisualizerProps> = ({
     const existingList = Array.isArray(slot.photos) ? [...slot.photos] : [];
     if (
       slot.photoUrl &&
-      (slot.photoUrl.startsWith('http') || slot.photoUrl.startsWith('data:image')) &&
+      (slot.photoUrl.startsWith('http') || isPendingMediaRef(slot.photoUrl)) &&
       !existingList.includes(slot.photoUrl)
     ) {
       existingList.unshift(slot.photoUrl);
@@ -339,7 +337,7 @@ export const BranchSpaceVisualizer: React.FC<BranchSpaceVisualizerProps> = ({
     const list = Array.isArray(cat.photos) ? [...cat.photos] : [];
     if (
       cat.defaultPhotoUrl &&
-      (cat.defaultPhotoUrl.startsWith('http') || cat.defaultPhotoUrl.startsWith('data:image')) &&
+      (cat.defaultPhotoUrl.startsWith('http') || isPendingMediaRef(cat.defaultPhotoUrl)) &&
       !list.includes(cat.defaultPhotoUrl)
     ) {
       list.unshift(cat.defaultPhotoUrl);
@@ -810,6 +808,7 @@ export const BranchSpaceVisualizer: React.FC<BranchSpaceVisualizerProps> = ({
                     photoKey={catFormPhotoUrl}
                     title={catFormName || 'معاينة الكاتجري'}
                     category={catFormName || 'كاتجري إعلاني'}
+                    uploadFolder="slots"
                     className="w-full h-28"
                     galleryPhotos={catFormPhotos}
                     onSaveEditedPhoto={(editedUrl) => {
@@ -892,6 +891,7 @@ export const BranchSpaceVisualizer: React.FC<BranchSpaceVisualizerProps> = ({
                           photoKey={cat.defaultPhotoUrl}
                           title={cat.name}
                           category={`${cat.defaultMonthlyPrice.toLocaleString('ar-EG')} ج.م/شهر`}
+                          uploadFolder="slots"
                           className="w-full h-28"
                           galleryPhotos={catPhotos}
                           onSaveEditedPhoto={(editedUrl) => {
@@ -1163,6 +1163,7 @@ export const BranchSpaceVisualizer: React.FC<BranchSpaceVisualizerProps> = ({
                         photoKey={slot.photoUrl}
                         title={slot.slotNumberOrName}
                         category={slot.slotType}
+                        uploadFolder="slots"
                         className="w-full h-48 transition-transform duration-300 group-hover:scale-102"
                         galleryPhotos={slotGallery}
                         onSaveEditedPhoto={(editedUrl) => {
@@ -1522,6 +1523,7 @@ export const BranchSpaceVisualizer: React.FC<BranchSpaceVisualizerProps> = ({
                     photoKey={editSlotPhotoUrl}
                     title={editSlotName}
                     category={editSlotType === '__new_cat__' ? editSlotCustomCategory : editSlotType}
+                    uploadFolder="slots"
                     className="w-full h-36"
                     galleryPhotos={editSlotPhotos}
                     onSaveEditedPhoto={(editedUrl) => {
@@ -1623,6 +1625,7 @@ export const BranchSpaceVisualizer: React.FC<BranchSpaceVisualizerProps> = ({
                 photoKey={assigningSlot.photoUrl}
                 title={assigningSlot.slotNumberOrName}
                 category={assigningSlot.slotType}
+                uploadFolder="slots"
                 className="w-16 h-14 rounded-lg shrink-0"
               />
               <div className="space-y-0.5 flex-1">
@@ -1761,15 +1764,8 @@ export const BranchSpaceVisualizer: React.FC<BranchSpaceVisualizerProps> = ({
                                   yr > currentStartYr && instantStartDate.endsWith('-12-24')
                                     ? `${yr}-01-01`
                                     : shiftDate(instantStartDate, '01-01');
-                                const startObj = new Date(nextStart);
-                                const endObj = new Date(startObj);
-                                endObj.setMonth(endObj.getMonth() + 1);
                                 setInstantStartDate(nextStart);
-                                setInstantEndDate(
-                                  !isNaN(endObj.getTime())
-                                    ? endObj.toISOString().split('T')[0]
-                                    : `${yr}-01-31`
-                                );
+                                setInstantEndDate(addMonthsInCairo(nextStart, 1));
                               }}
                               className={`px-2.5 py-1 rounded-md font-mono font-extrabold text-[11px] transition-colors cursor-pointer ${
                                 isActive
@@ -1881,7 +1877,7 @@ export const BranchSpaceVisualizer: React.FC<BranchSpaceVisualizerProps> = ({
                       const val = e.target.value;
                       setNewSlotType(val);
                       const hasUploadedRealPhoto =
-                        newSlotPhoto.startsWith('http') || newSlotPhoto.startsWith('data:image');
+                        newSlotPhoto.startsWith('http') || isPendingMediaRef(newSlotPhoto);
                       const foundCat = spaceCategories.find(c => c.name === val);
                       if (foundCat) {
                         setNewSlotDimensions(foundCat.defaultDimensions);

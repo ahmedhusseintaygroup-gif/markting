@@ -17,6 +17,7 @@ import {
   trackEventRequestViaRpc,
   resubmitRejectedEventViaRpc
 } from '../lib/supabase';
+import { todayInCairo, currentYearInCairo } from '../lib/dateUtils';
 import {
   Calendar,
   Store,
@@ -145,9 +146,7 @@ export const ExternalEventBookingView: React.FC<ExternalEventBookingViewProps> =
   const [bookingYear, setBookingYear] = useState<number>(2027);
   const [startDate, setStartDate] = useState<string>('2027-01-10');
   const [endDate, setEndDate] = useState<string>('2027-01-16');
-  const [bookingDate, setBookingDate] = useState<string>(
-    new Date().toISOString().split('T')[0]
-  );
+  const [bookingDate, setBookingDate] = useState<string>(todayInCairo());
   const [promoterCount, setPromoterCount] = useState<number>(
     initialScope === 'outdoor_campaign' ? 4 : 2
   );
@@ -761,7 +760,7 @@ export const ExternalEventBookingView: React.FC<ExternalEventBookingViewProps> =
         !isOutdoor && selectedIndoorBranchRows.length > 0
           ? selectedIndoorBranchRows.map(r => r.startDate).sort()[0] || startDate
           : startDate;
-      const yearStr = Number((earliestDateForCode || '').split('-')[0]) || bookingYear || new Date().getFullYear();
+      const yearStr = Number((earliestDateForCode || '').split('-')[0]) || bookingYear || currentYearInCairo();
       const randomDigits = Math.floor(100000 + Math.random() * 900000);
       const refCode = isOutdoor
         ? `TAY-OUT-${yearStr}-${randomDigits}`
@@ -857,7 +856,7 @@ export const ExternalEventBookingView: React.FC<ExternalEventBookingViewProps> =
           companyName: effectiveCompanyName,
           scope: isOutdoor ? 'outdoor_campaign' : 'internal_branch',
           branchesCount: savedBranchItems.length,
-          createdAt: new Date().toISOString().split('T')[0]
+          createdAt: todayInCairo()
         });
 
         const allStarts = savedBranchItems.map(i => i.startDate).sort();
@@ -1001,18 +1000,19 @@ export const ExternalEventBookingView: React.FC<ExternalEventBookingViewProps> =
         );
         const allStarts = savedItems.map(i => i.startDate).sort();
         const allEnds = savedItems.map(i => i.endDate).sort();
+        const finalRefCode = results.find(r => r.saveRes.success && r.saveRes.event?.requestNumber)?.saveRes.event?.requestNumber || refCode;
 
         saveRecentRequest({
-          requestNumber: refCode,
+          requestNumber: finalRefCode,
           title: finalTitle,
           companyName: company.name,
           scope: 'internal_branch',
           branchesCount: savedItems.length,
-          createdAt: new Date().toISOString().split('T')[0]
+          createdAt: todayInCairo()
         });
 
         setSubmittedBooking({
-          referenceCode: refCode,
+          referenceCode: finalRefCode,
           title: finalTitle,
           scope: 'internal_branch',
           companyName: company.name,
@@ -1089,17 +1089,18 @@ export const ExternalEventBookingView: React.FC<ExternalEventBookingViewProps> =
           return;
         }
 
+        const finalOutdoorRefCode = saveRes.event?.requestNumber || refCode;
         saveRecentRequest({
-          requestNumber: refCode,
+          requestNumber: finalOutdoorRefCode,
           title: finalTitle,
           companyName: company.name,
           scope: 'outdoor_campaign',
           branchesCount: 1,
-          createdAt: new Date().toISOString().split('T')[0]
+          createdAt: todayInCairo()
         });
 
         setSubmittedBooking({
-          referenceCode: refCode,
+          referenceCode: finalOutdoorRefCode,
           title: finalTitle,
           scope: 'outdoor_campaign',
           companyName: company.name,

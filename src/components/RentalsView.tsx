@@ -3,6 +3,14 @@ import { useApp } from '../context/AppContext';
 import { SpaceBooking, AdSpaceCategoryItem } from '../types';
 import { BranchSpaceVisualizer } from './BranchSpaceVisualizer';
 import { PhotoRenderer } from './PhotoRenderer';
+import {
+  todayInCairo,
+  addDaysInCairo,
+  addMonthsInCairo,
+  diffDaysYmd,
+  currentYearInCairo
+} from '../lib/dateUtils';
+import { isPendingMediaRef } from '../lib/offlineMediaQueue';
 import { 
   Building2, 
   Plus, 
@@ -50,7 +58,9 @@ export const RentalsView: React.FC = () => {
     setActiveTab,
     uploadPhoto,
     addCompany,
-    currentUser
+    currentUser,
+    slicePagination,
+    loadMoreSlice
   } = useApp();
 
   const isBranchUser = currentUser?.role === 'branch_user';
@@ -99,12 +109,8 @@ export const RentalsView: React.FC = () => {
     spaceCategories[0]?.fullTitle || spaceCategories[0]?.name || 'واجهة زجاجية رئيسية كاملة'
   );
   const [formCustomSpaceCategory, setFormCustomSpaceCategory] = useState('');
-  const [formStartDate, setFormStartDate] = useState(new Date().toISOString().split('T')[0]);
-  const [formEndDate, setFormEndDate] = useState(() => {
-    const d = new Date();
-    d.setMonth(d.getMonth() + 1);
-    return d.toISOString().split('T')[0];
-  });
+  const [formStartDate, setFormStartDate] = useState(todayInCairo());
+  const [formEndDate, setFormEndDate] = useState(() => addMonthsInCairo(todayInCairo(), 1));
   const [formPrice, setFormPrice] = useState(25000);
   const [formNotes, setFormNotes] = useState('');
   const [formArtworkUrl, setFormArtworkUrl] = useState<string>('');
@@ -207,7 +213,7 @@ export const RentalsView: React.FC = () => {
     const existingList = Array.isArray(cat.photos) ? [...cat.photos] : [];
     if (
       cat.defaultPhotoUrl &&
-      (cat.defaultPhotoUrl.startsWith('http') || cat.defaultPhotoUrl.startsWith('data:image')) &&
+      (cat.defaultPhotoUrl.startsWith('http') || isPendingMediaRef(cat.defaultPhotoUrl)) &&
       !existingList.includes(cat.defaultPhotoUrl)
     ) {
       existingList.unshift(cat.defaultPhotoUrl);
@@ -255,9 +261,8 @@ export const RentalsView: React.FC = () => {
   };
 
   const applyFormBookingYear = (targetYear: number) => {
-    const currentStartYr = Number((formStartDate || '').split('-')[0]) || new Date().getFullYear();
+    const currentStartYr = Number((formStartDate || '').split('-')[0]) || currentYearInCairo();
     const sParts = (formStartDate || '').split('-');
-    const eParts = (formEndDate || '').split('-');
 
     let nextStart =
       sParts.length === 3 ? `${targetYear}-${sParts[1]}-${sParts[2]}` : `${targetYear}-01-01`;
@@ -266,37 +271,25 @@ export const RentalsView: React.FC = () => {
     }
 
     // الحفاظ على مدة العقد الحالية عند تغيير السنة
-    const oldS = new Date(formStartDate);
-    const oldE = new Date(formEndDate);
     const diffDays =
-      !isNaN(oldS.getTime()) && !isNaN(oldE.getTime()) && oldE >= oldS
-        ? Math.max(1, Math.round((oldE.getTime() - oldS.getTime()) / (1000 * 60 * 60 * 24)))
+      formStartDate && formEndDate && formEndDate >= formStartDate
+        ? Math.max(1, diffDaysYmd(formStartDate, formEndDate))
         : 30;
-    const newStartObj = new Date(nextStart);
-    const newEndObj = new Date(newStartObj);
-    newEndObj.setDate(newEndObj.getDate() + diffDays);
-    const nextEnd = !isNaN(newEndObj.getTime())
-      ? newEndObj.toISOString().split('T')[0]
-      : eParts.length === 3
-      ? `${targetYear}-${eParts[1]}-${eParts[2]}`
-      : `${targetYear}-01-31`;
+    const nextEnd = addDaysInCairo(nextStart, diffDays);
 
     setFormStartDate(nextStart);
     setFormEndDate(nextEnd);
   };
 
   const applyFormQuickDuration = (months: number) => {
-    const startObj = new Date(formStartDate || `${new Date().getFullYear()}-01-01`);
-    if (isNaN(startObj.getTime())) return;
-    const endObj = new Date(startObj);
+    const baseStart = formStartDate || `${currentYearInCairo()}-01-01`;
     if (months === 12) {
-      const yr = startObj.getFullYear();
+      const yr = Number(baseStart.split('-')[0]) || currentYearInCairo();
       setFormStartDate(`${yr}-01-01`);
       setFormEndDate(`${yr}-12-31`);
       return;
     }
-    endObj.setMonth(endObj.getMonth() + months);
-    setFormEndDate(endObj.toISOString().split('T')[0]);
+    setFormEndDate(addMonthsInCairo(baseStart, months));
   };
 
   const openCreateBookingModal = () => {
@@ -404,9 +397,9 @@ export const RentalsView: React.FC = () => {
         artworkUrl: formArtworkUrl || undefined,
         notes: formNotes,
         preliminaryApprovedBy: initialStatus === 'preliminary_approved' || initialStatus === 'active' ? currentUser?.name : undefined,
-        preliminaryApprovedAt: initialStatus === 'preliminary_approved' || initialStatus === 'active' ? new Date().toISOString().split('T')[0] : undefined,
+        preliminaryApprovedAt: initialStatus === 'preliminary_approved' || initialStatus === 'active' ? todayInCairo() : undefined,
         finalApprovedBy: initialStatus === 'active' ? currentUser?.name : undefined,
-        finalApprovedAt: initialStatus === 'active' ? new Date().toISOString().split('T')[0] : undefined
+        finalApprovedAt: initialStatus === 'active' ? todayInCairo() : undefined
       });
       showNotice(
         initialStatus === 'pending_approval'
@@ -1284,6 +1277,18 @@ export const RentalsView: React.FC = () => {
             </tbody>
           </table>
         </div>
+        {slicePagination.bookings?.hasMore && (
+          <div className="p-3 bg-slate-50 border-t border-slate-200 flex justify-center">
+            <button
+              type="button"
+              disabled={slicePagination.bookings.loading}
+              onClick={() => loadMoreSlice('bookings')}
+              className="px-5 py-2 rounded-lg bg-white border border-slate-300 hover:bg-slate-100 disabled:opacity-50 text-xs font-bold text-slate-700 shadow-2xs cursor-pointer"
+            >
+              {slicePagination.bookings.loading ? 'جاري التحميل...' : 'تحميل المزيد من العقود'}
+            </button>
+          </div>
+        )}
       </div>
 
       {/* نافذة إضافة أو تعديل عقد / حجز مساحة إعلانية */}

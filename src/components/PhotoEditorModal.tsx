@@ -29,6 +29,12 @@ import {
   Eye,
   Layers
 } from 'lucide-react';
+import { uploadCanvasBlobToSupabase } from '../lib/supabase';
+import {
+  isPendingMediaRef,
+  getCachedPendingObjectUrl,
+  resolvePendingMediaFromIndexedDb
+} from '../lib/offlineMediaQueue';
 
 export type DrawingTool =
   | 'view'
@@ -63,9 +69,10 @@ interface PhotoEditorModalProps {
   title: string;
   category?: string;
   galleryPhotos?: string[];
+  uploadFolder?: 'slots' | 'reports' | 'inspections' | 'artworks' | 'general';
   initialMode?: 'view' | 'edit';
   onClose: () => void;
-  onSave?: (editedDataUrl: string) => void;
+  onSave?: (savedUrl: string) => void;
   onSelectGalleryPhoto?: (photoUrl: string) => void;
 }
 
@@ -102,6 +109,7 @@ export const PhotoEditorModal: React.FC<PhotoEditorModalProps> = ({
   title,
   category,
   galleryPhotos = [],
+  uploadFolder = 'general',
   initialMode = 'view',
   onClose,
   onSave,
@@ -229,31 +237,49 @@ export const PhotoEditorModal: React.FC<PhotoEditorModalProps> = ({
     []
   );
 
-  // تحميل الصورة الأساسية
+  // تحميل الصورة الأساسية (بما في ذلك صور pending:// المخزنة في IndexedDB)
   useEffect(() => {
     if (!isOpen) return;
-    const isRealUrl =
-      activePhotoUrl &&
-      (activePhotoUrl.startsWith('data:image') ||
-        activePhotoUrl.startsWith('http') ||
-        activePhotoUrl.startsWith('/'));
+    let cancelled = false;
 
-    if (isRealUrl) {
-      const img = new Image();
-      img.crossOrigin = 'anonymous';
-      img.onload = () => {
-        baseImageRef.current = img;
+    const loadSource = async () => {
+      let srcToLoad = activePhotoUrl;
+      if (isPendingMediaRef(srcToLoad)) {
+        srcToLoad = getCachedPendingObjectUrl(srcToLoad) || (await resolvePendingMediaFromIndexedDb(srcToLoad)) || '';
+      }
+      if (cancelled) return;
+
+      const isRealUrl =
+        Boolean(srcToLoad) &&
+        (srcToLoad.startsWith('blob:') ||
+          srcToLoad.startsWith('data:image') ||
+          srcToLoad.startsWith('http') ||
+          srcToLoad.startsWith('/'));
+
+      if (isRealUrl) {
+        const img = new Image();
+        img.crossOrigin = 'anonymous';
+        img.onload = () => {
+          if (cancelled) return;
+          baseImageRef.current = img;
+          renderCanvas();
+        };
+        img.onerror = () => {
+          if (cancelled) return;
+          baseImageRef.current = createFallbackGraphicCanvas('facade', title, category);
+          renderCanvas();
+        };
+        img.src = srcToLoad;
+      } else {
+        baseImageRef.current = createFallbackGraphicCanvas(activePhotoUrl || 'facade', title, category);
         renderCanvas();
-      };
-      img.onerror = () => {
-        baseImageRef.current = createFallbackGraphicCanvas('facade', title, category);
-        renderCanvas();
-      };
-      img.src = activePhotoUrl;
-    } else {
-      baseImageRef.current = createFallbackGraphicCanvas(activePhotoUrl || 'facade', title, category);
-      renderCanvas();
-    }
+      }
+    };
+
+    loadSource();
+    return () => {
+      cancelled = true;
+    };
   }, [isOpen, activePhotoUrl, title, category, createFallbackGraphicCanvas]);
 
   // دالة رسم عنصر واحد (قلم، سهم، مستطيل، دائرة، نص، ختم)
@@ -518,17 +544,30 @@ export const PhotoEditorModal: React.FC<PhotoEditorModalProps> = ({
     setTimeout(() => setStatusBanner(null), 3000);
   };
 
-  const handleSaveToSystem = () => {
+  const handleSaveToSystem = async () => {
     const canvas = canvasRef.current;
     if (!canvas || !onSave) return;
     setIsSaving(true);
     try {
-      const dataUrl = canvas.toDataURL('image/jpeg', 0.78);
-      onSave(dataUrl);
-      setActivePhotoUrl(dataUrl);
+      const blob = await new Promise<Blob | null>((resolve) => {
+        canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.84);
+      });
+      if (!blob) {
+        setStatusBanner('تعذر تجهيز الصورة المعدلة للحفظ');
+        setTimeout(() => setStatusBanner(null), 2500);
+        return;
+      }
+
+      const uploadRes = await uploadCanvasBlobToSupabase(blob, uploadFolder);
+      onSave(uploadRes.url);
+      setActivePhotoUrl(uploadRes.url);
       setActions([]);
       setRedoStack([]);
-      setStatusBanner('تم حفظ الصورة المعدلة والرسومات في النظام بنجاح ✓');
+      setStatusBanner(
+        uploadRes.isCloudStorage
+          ? 'تم رفع وحفظ الصورة المعدلة في السحابة بنجاح ✓'
+          : 'تم حفظ الصورة المعدلة محلياً وسيتم رفعها تلقائياً عند عودة الإنترنت ✓'
+      );
       setTimeout(() => {
         setStatusBanner(null);
         onClose();
@@ -943,22 +982,27 @@ export const PhotoEditorModal: React.FC<PhotoEditorModalProps> = ({
                 <Layers className="w-3.5 h-3.5 text-orange-400" />
                 <span>ألبوم المساحة ({galleryPhotos.length}):</span>
               </span>
-              {galleryPhotos.map((gUrl, idx) => (
-                <img
-                  key={idx}
-                  src={gUrl}
-                  alt=""
-                  onClick={() => {
-                    setActivePhotoUrl(gUrl);
-                    setActions([]);
-                    setRedoStack([]);
-                    onSelectGalleryPhoto?.(gUrl);
-                  }}
-                  className={`w-10 h-10 rounded-lg object-cover cursor-pointer border-2 transition-all ${
-                    activePhotoUrl === gUrl ? 'border-orange-500 scale-105' : 'border-slate-700 opacity-70 hover:opacity-100'
-                  }`}
-                />
-              ))}
+              {galleryPhotos.map((gUrl, idx) => {
+                const resolvedThumb = isPendingMediaRef(gUrl)
+                  ? getCachedPendingObjectUrl(gUrl) || gUrl
+                  : gUrl;
+                return (
+                  <img
+                    key={idx}
+                    src={resolvedThumb}
+                    alt=""
+                    onClick={() => {
+                      setActivePhotoUrl(gUrl);
+                      setActions([]);
+                      setRedoStack([]);
+                      onSelectGalleryPhoto?.(gUrl);
+                    }}
+                    className={`w-10 h-10 rounded-lg object-cover cursor-pointer border-2 transition-all ${
+                      activePhotoUrl === gUrl ? 'border-orange-500 scale-105' : 'border-slate-700 opacity-70 hover:opacity-100'
+                    }`}
+                  />
+                );
+              })}
             </div>
           )}
         </div>
