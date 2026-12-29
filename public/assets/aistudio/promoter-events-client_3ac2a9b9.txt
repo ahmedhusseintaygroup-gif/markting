@@ -1,0 +1,69 @@
+From b79394794a4fa8bc9ad6b4b6e33f28ad46251120 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 08:27:36 +0000
+Subject: [PATCH] fix: load a promoter's own events again
+
+Promoter accounts loaded no events, so the attendance screen could not
+find the event a promoter works at. With promoter_access_fix.sql, RLS
+returns only the promoter's own company events (or events listing its
+phone), so the client can load them again:
+
+- add 'events' to the promoter_portal slices and allow it for promoters
+- load the company lookup for promoters too (RLS limits it to their company)
+- do not branch-filter the events slice for promoters
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/context/AppContext.tsx | 7 ++++---
+ src/lib/supabase.ts        | 3 ++-
+ 2 files changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/src/context/AppContext.tsx b/src/context/AppContext.tsx
+index ae03422..473eda6 100644
+--- a/src/context/AppContext.tsx
++++ b/src/context/AppContext.tsx
+@@ -472,7 +472,7 @@ const TAB_REQUIRED_SLICES: Record<AppTab, DataSliceKey[]> = {
+   company_portal: ['branchSlots', 'bookings', 'events'],
+   inspection: ['inspections'],
+   live_feed: ['fieldReports', 'branchSlots'],
+-  promoter_portal: ['permanentPromoters', 'promoterAttendance'],
++  promoter_portal: ['events', 'permanentPromoters', 'promoterAttendance'],
+   users: [],
+   schema: []
+ };
+@@ -482,7 +482,8 @@ const filterSlicesForUserRole = (
+   slices: DataSliceKey[]
+ ): DataSliceKey[] => {
+   if (role === 'company_promoter') {
+-    return slices.filter(s => s === 'permanentPromoters' || s === 'promoterAttendance');
++    // RLS returns only the promoter's own company events (promoter_access_fix.sql)
++    return slices.filter(s => s === 'events' || s === 'permanentPromoters' || s === 'promoterAttendance');
+   }
+   return slices;
+ };
+@@ -1017,7 +1018,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children
+     }
+ 
+     let activeCompanies = companiesRef.current;
+-    if (lookups && activeAuthUser?.role !== 'company_promoter') {
++    if (lookups) {
+       const filteredCompanies = lookups.companies.filter(
+         c => !isIdProtectedDeleted(c.id, pendingDeletedCompanyIdsRef.current, recentlyDeletedCompaniesRef.current)
+       );
+diff --git a/src/lib/supabase.ts b/src/lib/supabase.ts
+index 1373920..815182f 100644
+--- a/src/lib/supabase.ts
++++ b/src/lib/supabase.ts
+@@ -2598,7 +2598,8 @@ export const fetchPaginatedSliceFromSupabase = async <T = any>(
+         .select('*', { count: 'exact' })
+         .order('created_at', { ascending: false })
+         .range(from, to);
+-      if (scopedBranchId) query = query.eq('branch_id', scopedBranchId);
++      // a promoter works its company's events in any branch; RLS already limits the rows
++      if (scopedBranchId && options.role !== 'company_promoter') query = query.eq('branch_id', scopedBranchId);
+       const { data, count, error } = await query;
+       if (error) return { items: [], hasMore: false, totalCount: null, page, pageSize, error: true };
+       const rows = data || [];
+-- 
+2.43.0
+

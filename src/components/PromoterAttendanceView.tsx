@@ -86,11 +86,14 @@ export const PromoterAttendanceView: React.FC = () => {
 
     if (!branch) return;
 
+    const matchedEvent =
+      myEvents.find(ev => ev.branchId === branch.id || ev.branchIds?.includes(branch.id)) || myEvents[0];
+
     recordPromoterCheckIn({
       branchId: branch.id,
       branchName: branch.name,
-      eventId: myEvents[0]?.id,
-      eventTitle: myEvents[0]?.title,
+      eventId: matchedEvent?.id,
+      eventTitle: matchedEvent?.title,
       companyName: promoterCompany,
       promoterName: promoterDisplayName,
       promoterPhone: currentUser?.phone || '01000000201',

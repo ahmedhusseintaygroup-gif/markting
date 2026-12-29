@@ -41,7 +41,6 @@ import {
   Key,
   Copy,
   Activity,
-  Wifi,
   CheckCircle,
   AlertTriangle,
   Play,
@@ -86,7 +85,6 @@ export const BranchesView: React.FC = () => {
     supabaseStatus,
     supabaseMessage,
     isSyncingToCloud,
-    reloadBranchesFromCloud,
     syncBranchesToSupabase,
     syncAllToSupabase,
     initSupabaseBranchesWithSeed,
@@ -966,17 +964,6 @@ GRANT EXECUTE ON FUNCTION public.init_branches_table() TO anon, authenticated, s
     }
   };
 
-  const handleReloadFromCloud = async () => {
-    const config = getSupabaseConfig();
-    if (!config.isConfigured) {
-      setShowSupabaseModal(true);
-      showToast('يرجى إدخال مفتاح Supabase Anon Key أولاً للتحميل من السحابة');
-      return;
-    }
-    await reloadBranchesFromCloud();
-    showToast('تم تحديث بيانات الفروع من Supabase');
-  };
-
   // حساب التوزيع الجغرافي الفعلي لفروع طاي الـ 75
   const governorates = [
     { id: 'all', label: `جميع الفروع (${branches.length})` },
@@ -1580,104 +1567,6 @@ GRANT EXECUTE ON FUNCTION public.init_branches_table() TO anon, authenticated, s
         </div>
       ) : (
         <>
-          {/* شريط المزامنة السحابية وقاعدة بيانات Supabase المباشرة */}
-          <div className="bg-gradient-to-r from-slate-900 via-slate-800 to-slate-900 text-white p-3.5 sm:p-4 rounded-2xl border border-slate-700/60 shadow-md">
-            <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-              
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-emerald-500/20 to-teal-500/20 border border-emerald-500/30 flex items-center justify-center text-emerald-400 shrink-0">
-                  <Database className="w-5 h-5" />
-                </div>
-                <div>
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="font-extrabold text-sm text-white">قاعدة بيانات Supabase السحابية</span>
-                    <span className="font-mono text-[11px] bg-slate-800 text-slate-300 px-2 py-0.5 rounded border border-slate-700">
-                      مشروع: rpispqlijsfroruxidsd
-                    </span>
-
-                    {supabaseStatus === 'connected' && (
-                      <span className="inline-flex items-center gap-1.5 text-[11px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
-                        <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
-                        <span>متصل سحابياً (Live Cloud)</span>
-                      </span>
-                    )}
-
-                    {supabaseStatus === 'checking' && (
-                      <span className="inline-flex items-center gap-1.5 text-[11px] font-bold px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/30">
-                        <RefreshCw className="w-3 h-3 animate-spin" />
-                        <span>جاري فحص الاتصال...</span>
-                      </span>
-                    )}
-
-                    {(supabaseStatus === 'unconfigured' || supabaseStatus === 'error') && (
-                      <span className="inline-flex items-center gap-1.5 text-[11px] font-bold px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-200 border border-amber-500/30">
-                        <Wifi className="w-3 h-3 text-amber-400" />
-                        <span>الوضع المحلي التلقائي النشط</span>
-                      </span>
-                    )}
-                  </div>
-                  <p className="text-xs text-slate-300 mt-0.5">
-                    {supabaseMessage}
-                  </p>
-                </div>
-              </div>
-
-              <div className="flex items-center gap-2 flex-wrap">
-                <button
-                  onClick={handleSyncToCloud}
-                  disabled={isSyncingToCloud}
-                  className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-xl transition-all shadow-xs cursor-pointer"
-                  title="مزامنة كافة الجداول الـ 9 والصور إلى قاعدة بيانات Supabase"
-                >
-                  {isSyncingToCloud ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <UploadCloud className="w-3.5 h-3.5" />}
-                  <span>{isSyncingToCloud ? 'جاري رفع الجداول الـ 9...' : 'مزامنة كافة الجداول والصور (9 جداول)'}</span>
-                </button>
-
-                <button
-                  onClick={handleReloadFromCloud}
-                  className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl transition-all border border-slate-700 cursor-pointer"
-                  title="تحديث واستدعاء الفروع الحقيقية من Supabase"
-                >
-                  <RefreshCw className="w-3.5 h-3.5 text-slate-400" />
-                  <span>تحديث من السحابة</span>
-                </button>
-              </div>
-
-            </div>
-
-            {/* تنبيه إذا تم إدخال مفتاح سري محظور بالمتصفح */}
-            {getSupabaseConfig().isSecretKey && (
-              <div className="mt-3 pt-3 border-t border-rose-500/40 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 bg-rose-500/15 -mx-1 px-3 py-2 rounded-xl border border-rose-500/30 text-xs text-rose-200">
-                <div className="flex items-center gap-2">
-                  <ShieldAlert className="w-4 h-4 text-rose-400 shrink-0" />
-                  <span>تنبيه أمان: تم إدخال مفتاح <strong>service_role سري</strong> محظور بالمتصفح. يرجى استبداله بمفتاح <strong>anon public</strong> العام.</span>
-                </div>
-                <button
-                  onClick={() => setShowSupabaseModal(true)}
-                  className="px-3 py-1 bg-rose-500 hover:bg-rose-400 text-white font-extrabold rounded-lg transition-colors whitespace-nowrap text-[11px] cursor-pointer self-start sm:self-auto shadow-xs"
-                >
-                  استبدال المفتاح الآن ←
-                </button>
-              </div>
-            )}
-
-            {/* تنبيه سريع إذا لم يتم إدخال المفتاح بعد */}
-            {!getSupabaseConfig().isConfigured && !getSupabaseConfig().isSecretKey && (
-              <div className="mt-3 pt-3 border-t border-slate-700/80 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 bg-amber-500/10 -mx-1 px-3 py-2 rounded-xl border border-amber-500/20 text-xs text-amber-200">
-                <div className="flex items-center gap-2">
-                  <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
-                  <span>خطوة واحدة لتفعيل المزامنة: يرجى إدخال مفتاح <strong>Anon Public Key</strong> لمشروعك السحابي (rpispqlijsfroruxidsd).</span>
-                </div>
-                <button
-                  onClick={() => setShowSupabaseModal(true)}
-                  className="px-3 py-1 bg-amber-400 hover:bg-amber-300 text-slate-950 font-extrabold rounded-lg transition-colors whitespace-nowrap text-[11px] cursor-pointer self-start sm:self-auto shadow-xs"
-                >
-                  تهيئة المفتاح الآن ←
-                </button>
-              </div>
-            )}
-          </div>
-
           {/* العنوان وأدوات البحث والإضافة */}
           <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4 pb-2 border-b border-orange-100">
             <div>

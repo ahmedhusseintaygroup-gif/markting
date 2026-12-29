@@ -472,7 +472,7 @@ const TAB_REQUIRED_SLICES: Record<AppTab, DataSliceKey[]> = {
   company_portal: ['branchSlots', 'bookings', 'events'],
   inspection: ['inspections'],
   live_feed: ['fieldReports', 'branchSlots'],
-  promoter_portal: ['permanentPromoters', 'promoterAttendance'],
+  promoter_portal: ['events', 'permanentPromoters', 'promoterAttendance'],
   users: [],
   schema: []
 };
@@ -482,7 +482,8 @@ const filterSlicesForUserRole = (
   slices: DataSliceKey[]
 ): DataSliceKey[] => {
   if (role === 'company_promoter') {
-    return slices.filter(s => s === 'permanentPromoters' || s === 'promoterAttendance');
+    // RLS returns only the promoter's own company events or events listing their phone
+    return slices.filter(s => s === 'events' || s === 'permanentPromoters' || s === 'promoterAttendance');
   }
   return slices;
 };
@@ -1017,7 +1018,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     let activeCompanies = companiesRef.current;
-    if (lookups && activeAuthUser?.role !== 'company_promoter') {
+    if (lookups) {
       const filteredCompanies = lookups.companies.filter(
         c => !isIdProtectedDeleted(c.id, pendingDeletedCompanyIdsRef.current, recentlyDeletedCompaniesRef.current)
       );
@@ -3221,17 +3222,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     }
 
-    addFieldReport({
-      branchId: payload.branchId,
-      branchName: payload.branchName,
-      title: `إثبات حضور بروموتر: ${payload.promoterName} (${payload.companyName})`,
-      category: 'متابعة بروموتر',
-      assignedStaff: payload.promoterName,
-      photoUrl: 'promoter',
-      status: 'verified',
-      companyName: payload.companyName,
-      notes: `تم تسجيل الحضور الساعة ${timeStr}${payload.eventTitle ? ` في إيفينت (${payload.eventTitle})` : ''}${payload.notes ? ` - ملاحظات: ${payload.notes}` : ''}`
-    });
+    if (currentUser?.role !== 'company_promoter') {
+      addFieldReport({
+        branchId: payload.branchId,
+        branchName: payload.branchName,
+        title: `إثبات حضور بروموتر: ${payload.promoterName} (${payload.companyName})`,
+        category: 'متابعة بروموتر',
+        assignedStaff: payload.promoterName,
+        photoUrl: 'promoter',
+        status: 'verified',
+        companyName: payload.companyName,
+        notes: `تم تسجيل الحضور الساعة ${timeStr}${payload.eventTitle ? ` في إيفينت (${payload.eventTitle})` : ''}${payload.notes ? ` - ملاحظات: ${payload.notes}` : ''}`
+      });
+    }
 
     upsertPromoterAttendanceToSupabase(newEntry, branches);
 

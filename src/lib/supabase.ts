@@ -1658,9 +1658,16 @@ export const upsertEventDetailedToSupabase = async (
       .maybeSingle();
 
     if (!existingCompanyRow && built.companyToEnsure) {
-      const compRes = await upsertCompanyDetailedToSupabase(built.companyToEnsure);
-      if (!compRes.success) {
-        return { success: false, error: compRes.error || 'تعذر تسجيل بيانات الشركة حالياً. يرجى المحاولة مرة أخرى.' };
+      const { data: existingEventRow } = await client
+        .from('marketing_events')
+        .select('id')
+        .eq('id', built.eventUuid)
+        .maybeSingle();
+      if (!existingEventRow) {
+        const compRes = await upsertCompanyDetailedToSupabase(built.companyToEnsure);
+        if (!compRes.success) {
+          return { success: false, error: compRes.error || 'تعذر تسجيل بيانات الشركة حالياً. يرجى المحاولة مرة أخرى.' };
+        }
       }
     }
 
@@ -2598,7 +2605,8 @@ export const fetchPaginatedSliceFromSupabase = async <T = any>(
         .select('*', { count: 'exact' })
         .order('created_at', { ascending: false })
         .range(from, to);
-      if (scopedBranchId) query = query.eq('branch_id', scopedBranchId);
+      // Promoters work their company's events across any branch; RLS already scopes visible rows
+      if (scopedBranchId && options.role !== 'company_promoter') query = query.eq('branch_id', scopedBranchId);
       const { data, count, error } = await query;
       if (error) return { items: [], hasMore: false, totalCount: null, page, pageSize, error: true };
       const rows = data || [];
@@ -2767,13 +2775,10 @@ export const fetchBootstrapLookupsFromSupabase = async (
       ? existingBranches
       : (await fetchBranchesFromSupabase()) || [];
 
-    const shouldLoadFullCompanies = role !== 'company_promoter';
     const shouldLoadTemplates = role !== 'company_promoter';
 
     const [compRes, catsRes, tplsRes, classesSettingRes] = await Promise.all([
-      shouldLoadFullCompanies
-        ? client.from('partner_companies').select('*').order('created_at', { ascending: false }).range(0, 499)
-        : Promise.resolve({ data: [], error: null }),
+      client.from('partner_companies').select('*').order('created_at', { ascending: false }).range(0, 499),
       client.from('space_categories').select('*').order('sort_order', { ascending: true }).range(0, 99),
       shouldLoadTemplates
         ? client.from('inspection_templates').select('*').order('display_order', { ascending: true }).range(0, 199)
@@ -3008,6 +3013,32 @@ export interface ExternalBookingRpcInput {
   }>;
 }
 
+const mapExternalBookingRpcError = (
+  error: { message?: string; code?: string; status?: number } | null | undefined,
+  fallback: string
+): string => {
+  const msg = String(error?.message || '');
+  if (msg.includes('ALEXANDRIA_BRANCH_LIMIT_EXCEEDED')) {
+    return 'الحد الأقصى لحجز فروع الإسكندرية هو 6 فروع فقط في الطلب، أما باقي المحافظات فالعدد مفتوح.';
+  }
+  if (msg.includes('BRANCH_DURATION_EXCEEDED')) {
+    const match = msg.match(/BRANCH_DURATION_EXCEEDED\|([^|\n]+)(?:\|(\d+))?/);
+    const branchName = match?.[1]?.trim();
+    return branchName
+      ? `أقصى مدة حجز مسموحة للفرع الواحد هي 5 أيام فقط (تم تجاوزها في ${branchName}).`
+      : 'أقصى مدة حجز مسموحة للفرع الواحد هي 5 أيام فقط.';
+  }
+  if (msg.includes('DUPLICATE_BRANCH_MONTH_BOOKING')) {
+    const match = msg.match(/DUPLICATE_BRANCH_MONTH_BOOKING\|([^|\n]+)\|([0-9-]+)/);
+    const branchName = match?.[1]?.trim();
+    const monthStr = match?.[2]?.trim();
+    return branchName
+      ? `لا يجوز حجز نفس الفرع لنفس الشركة مرتين في نفس الشهر (${branchName}${monthStr ? ` — شهر ${monthStr}` : ''}).`
+      : 'لا يجوز حجز نفس الفرع لنفس الشركة أكثر من مرة في نفس الشهر.';
+  }
+  return formatSupabaseWriteError(error, fallback);
+};
+
 export const submitExternalEventBookingViaRpc = async (
   input: ExternalBookingRpcInput
 ): Promise<{
@@ -3037,7 +3068,7 @@ export const submitExternalEventBookingViaRpc = async (
       return {
         success: false,
         rpcMissing: isMissingRpc,
-        error: formatSupabaseWriteError(
+        error: mapExternalBookingRpcError(
           error,
           'عذراً، تعذر إرسال طلب الحجز في الوقت الحالي. يرجى المحاولة مرة أخرى بعد لحظات.'
         )
@@ -3326,7 +3357,7 @@ export const resubmitRejectedEventViaRpc = async (
       return {
         success: false,
         rpcMissing: isMissingRpc,
-        error: formatSupabaseWriteError(
+        error: mapExternalBookingRpcError(
           error,
           'عذراً، تعذر حفظ التعديل وإعادة إرسال الطلب حالياً. يرجى المحاولة مرة أخرى.'
         )

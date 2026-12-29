@@ -1,0 +1,62 @@
+\pset tuples_only on
+\set ON_ERROR_STOP 0
+INSERT INTO promoter_attendance (id,user_id,promoter_name,company_name,branch_id,attendance_date,check_in_time) VALUES
+ ('b0000000-0000-4000-8000-000000000001','9a000000-0000-4000-8000-000000000002','Branch Person','Beta','22222222-2222-4222-8222-222222222222','2026-12-28','08:00');
+\echo === PROMOTER (Alpha, phone 01011112222)
+SET ROLE authenticated; SET request.jwt.claim.sub = '0a000000-0000-4000-8000-000000000003';
+SELECT 'events: ' || string_agg(title, ', ' ORDER BY title) FROM marketing_events;
+SELECT 'companies: ' || string_agg(name, ',' ORDER BY name) FROM partner_companies;
+SELECT 'promoter rows visible: ' || count(*) FROM event_promoters;
+SELECT 'bookings: ' || count(*) FROM space_bookings;
+\echo -- create new event for Beta at B2 (expect error)
+INSERT INTO marketing_events (id,title,scope,branch_id,company_id,start_date,end_date) VALUES ('e9999999-9999-4999-8999-999999999999','promoter-made','internal_branch','22222222-2222-4222-8222-222222222222','c2222222-2222-4222-8222-222222222222','2027-01-01','2027-01-02');
+\echo -- create new event for own company Alpha (expect error)
+INSERT INTO marketing_events (id,title,scope,branch_id,company_id,start_date,end_date) VALUES ('e8888888-8888-4888-8888-888888888888','promoter-made2','internal_branch','11111111-1111-4111-8111-111111111111','c1111111-1111-4111-8111-111111111111','2027-01-01','2027-01-02');
+\echo -- add fake promoter row to Beta event E2
+INSERT INTO event_promoters (event_id,name,phone) VALUES ('e2222222-2222-4222-8222-222222222222','Fake','0100');
+\echo -- add promoter row to E2 for an event it cannot see? E4 (Beta, not listed)
+INSERT INTO event_promoters (event_id,name,phone) VALUES ('e4444444-4444-4444-8444-444444444444','Promo One','01011112222');
+\echo -- upsert E1 like the app (try changing status/title/dates; sales 500)
+INSERT INTO marketing_events (id,title,scope,branch_id,company_id,start_date,end_date,status,notes,actual_sales_revenue)
+VALUES ('e1111111-1111-4111-8111-111111111111','HACK','internal_branch','11111111-1111-4111-8111-111111111111','c1111111-1111-4111-8111-111111111111','2027-01-01','2027-01-02','completed','{"approvalStatus":"rejected","promotersExtra":{"a1":"x"}}',500)
+ON CONFLICT (id) DO UPDATE SET title=EXCLUDED.title, start_date=EXCLUDED.start_date, end_date=EXCLUDED.end_date, status=EXCLUDED.status, notes=EXCLUDED.notes, actual_sales_revenue=EXCLUDED.actual_sales_revenue;
+\echo -- upsert promoter rows of E1 (own + other)
+INSERT INTO event_promoters (id,event_id,name,phone,status,sales_achieved,check_in_time) VALUES
+ ('a1111111-1111-4111-8111-111111111111','e1111111-1111-4111-8111-111111111111','Promo One','010 1111 2222','present',300,'10:00'),
+ ('a2222222-2222-4222-8222-222222222222','e1111111-1111-4111-8111-111111111111','Other Promo','01099998888','present',9999,'10:00')
+ON CONFLICT (id) DO UPDATE SET status=EXCLUDED.status, sales_achieved=EXCLUDED.sales_achieved, check_in_time=EXCLUDED.check_in_time;
+\echo -- attendance in another user name (should be stamped as self)
+INSERT INTO promoter_attendance (id,user_id,promoter_name,company_name,branch_id,event_id,attendance_date,check_in_time,sales_achieved)
+VALUES ('b0000000-0000-4000-8000-000000000002','9a000000-0000-4000-8000-000000000002','Someone Else','Beta','22222222-2222-4222-8222-222222222222','e4444444-4444-4444-8444-444444444444','2026-12-29','09:00',99999);
+\echo -- own normal check-in on E1
+INSERT INTO promoter_attendance (id,user_id,promoter_name,company_name,branch_id,event_id,attendance_date,check_in_time,sales_achieved)
+VALUES ('b0000000-0000-4000-8000-000000000003','9a000000-0000-4000-8000-000000000003','Promo One','Alpha','11111111-1111-4111-8111-111111111111','e1111111-1111-4111-8111-111111111111','2026-12-29','10:00',120);
+\echo -- update the branch person attendance (expect 0 rows)
+UPDATE promoter_attendance SET sales_achieved=1 WHERE id='b0000000-0000-4000-8000-000000000001';
+\echo -- checkout own attendance
+UPDATE promoter_attendance SET check_out_time='15:00', status='checked_out', sales_achieved=200 WHERE id='b0000000-0000-4000-8000-000000000003';
+RESET ROLE;
+SELECT 'new events by promoter: ' || count(*) FROM marketing_events WHERE title LIKE 'promoter-made%';
+SELECT 'fake rows: ' || count(*) FROM event_promoters WHERE name='Fake' OR event_id='e4444444-4444-4444-8444-444444444444';
+SELECT 'E1: ' || title || ' | ' || status || ' | ' || start_date || ' | sales=' || actual_sales_revenue || ' | ' || notes FROM marketing_events WHERE id='e1111111-1111-4111-8111-111111111111';
+SELECT 'E1 rows: ' || string_agg(name || '=' || sales_achieved || '/' || status, ', ' ORDER BY name) FROM event_promoters WHERE event_id='e1111111-1111-4111-8111-111111111111';
+SELECT 'att: ' || id || ' user=' || user_id || ' name=' || promoter_name || ' co=' || company_name || ' event=' || coalesce(event_id::text,'none') || ' sales=' || sales_achieved || ' status=' || status FROM promoter_attendance ORDER BY id;
+\echo === BRANCH USER B1
+SET ROLE authenticated; SET request.jwt.claim.sub = '0a000000-0000-4000-8000-000000000002';
+SELECT 'companies: ' || string_agg(name, ',' ORDER BY name) FROM partner_companies;
+SELECT 'events: ' || string_agg(title, ',' ORDER BY title) FROM marketing_events;
+RESET ROLE;
+\echo === ADMIN
+SET ROLE authenticated; SET request.jwt.claim.sub = '0a000000-0000-4000-8000-000000000001';
+SELECT 'companies: ' || count(*) FROM partner_companies;
+INSERT INTO marketing_events (id,title,scope,branch_id,company_id,start_date,end_date) VALUES ('e5555555-5555-4555-8555-555555555555','admin new','internal_branch','11111111-1111-4111-8111-111111111111','c2222222-2222-4222-8222-222222222222','2027-01-01','2027-01-02');
+UPDATE marketing_events SET status='done_by_admin' WHERE id='e2222222-2222-4222-8222-222222222222';
+INSERT INTO promoter_attendance (user_id,promoter_name,company_name,branch_id,attendance_date,check_in_time) VALUES ('9a000000-0000-4000-8000-000000000003','Promo One','Alpha','11111111-1111-4111-8111-111111111111','2026-12-29','11:00');
+RESET ROLE;
+SELECT 'admin event: ' || count(*) FROM marketing_events WHERE id='e5555555-5555-4555-8555-555555555555';
+SELECT 'E2: ' || status FROM marketing_events WHERE id='e2222222-2222-4222-8222-222222222222';
+SELECT 'admin attendance for promoter: ' || count(*) FROM promoter_attendance WHERE check_in_time='11:00' AND user_id='9a000000-0000-4000-8000-000000000003';
+\echo === public RPC as logged-in promoter
+SET ROLE authenticated; SET request.jwt.claim.sub = '0a000000-0000-4000-8000-000000000003';
+SELECT 'rpc ok: ' || (submit_external_event_booking('{"companyName":"Gamma","contactPhone":"0123","title":"t","scope":"internal_branch","branches":[{"branchId":"11111111-1111-4111-8111-111111111111","branchName":"Branch One","startDate":"2027-02-01","endDate":"2027-02-02"}]}'::jsonb) IS NOT NULL);
+RESET ROLE;

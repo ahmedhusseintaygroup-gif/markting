@@ -1,0 +1,462 @@
+-- ============================================================================
+-- Tay Group Marketing: close the promoter write hole and give promoters their own events back
+-- Built on supabase/schema_rls_and_rpcs.sql as of commit 49b82c3.
+--
+-- Run it in the Supabase SQL editor AFTER schema_rls_and_rpcs.sql.
+-- schema_rls_and_rpcs.sql drops every policy on its tables each time it runs,
+-- so run this file again every time you re-run schema_rls_and_rpcs.sql.
+-- The whole file is one transaction: if any statement fails, nothing changes.
+--
+-- What it does:
+--   1. canCheckInPromoter no longer counts as "can write events" (that let a promoter
+--      create events for any company and add promoters to any event).
+--   2. A promoter can read only its own company's events (or events where its phone is
+--      listed), the promoter rows of those events, its own company, and its own company's
+--      permanent schedules.
+--   3. On those events a promoter can change only the sales figure, the promoter extras
+--      in notes, and its own promoter row. It cannot create an event.
+--   4. Attendance rows written by a promoter are always stamped with its own user id,
+--      name, phone and company, so it cannot record attendance in someone else's name.
+--   5. Branch accounts read only companies that have an event or booking at their branch.
+-- ============================================================================
+
+BEGIN;
+
+-- ----------------------------------------------------------------------------
+-- 1. Helper functions
+-- ----------------------------------------------------------------------------
+
+CREATE OR REPLACE FUNCTION public.perm_on(p_perms JSONB, p_key TEXT)
+RETURNS BOOLEAN
+LANGUAGE sql
+IMMUTABLE
+AS $$
+  SELECT lower(COALESCE(p_perms->>p_key, 'false')) = 'true';
+$$;
+
+CREATE OR REPLACE FUNCTION public.is_promoter()
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT COALESCE(public.my_app_role() = 'company_promoter', FALSE);
+$$;
+
+-- Companies linked to the signed-in promoter (by company_id, or by company name)
+CREATE OR REPLACE FUNCTION public.my_company_ids()
+RETURNS SETOF UUID
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT c.id
+  FROM public.partner_companies c
+  JOIN public.app_users u
+    ON u.auth_user_id = auth.uid() AND u.is_active = TRUE
+  WHERE c.id = u.company_id
+     OR (
+       NULLIF(btrim(COALESCE(u.company_name, '')), '') IS NOT NULL
+       AND lower(btrim(c.name)) = lower(btrim(u.company_name))
+     );
+$$;
+
+CREATE OR REPLACE FUNCTION public.my_phone_digits()
+RETURNS TEXT
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT NULLIF(regexp_replace(COALESCE(phone, ''), '[^0-9]', '', 'g'), '')
+  FROM public.app_users
+  WHERE auth_user_id = auth.uid() AND is_active = TRUE
+  LIMIT 1;
+$$;
+
+-- Can the signed-in promoter see this event? (own company, or its phone is on the promoter list)
+CREATE OR REPLACE FUNCTION public.promoter_can_see_event(p_event_id UUID, p_company_id UUID)
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_phone TEXT;
+BEGIN
+  IF NOT public.is_promoter() THEN
+    RETURN FALSE;
+  END IF;
+  IF p_company_id IN (SELECT public.my_company_ids()) THEN
+    RETURN TRUE;
+  END IF;
+  v_phone := public.my_phone_digits();
+  IF v_phone IS NOT NULL AND length(v_phone) >= 8 AND EXISTS (
+    SELECT 1 FROM public.event_promoters ep
+    WHERE ep.event_id = p_event_id
+      AND regexp_replace(COALESCE(ep.phone, ''), '[^0-9]', '', 'g') = v_phone
+  ) THEN
+    RETURN TRUE;
+  END IF;
+  RETURN FALSE;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.promoter_can_see_event_by_id(p_event_id UUID)
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT COALESCE((
+    SELECT public.promoter_can_see_event(e.id, e.company_id)
+    FROM public.marketing_events e
+    WHERE e.id = p_event_id
+  ), FALSE);
+$$;
+
+-- Who may see a company row
+CREATE OR REPLACE FUNCTION public.can_see_company(p_company_id UUID)
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT
+    public.is_hq_staff()
+    OR public.can_write_bookings()
+    OR public.can_write_events()
+    OR (public.is_promoter() AND p_company_id IN (SELECT public.my_company_ids()))
+    OR (
+      public.my_app_role() = 'branch_user'
+      AND public.my_branch_id() IS NOT NULL
+      AND (
+        EXISTS (SELECT 1 FROM public.space_bookings s
+                WHERE s.company_id = p_company_id AND s.branch_id = public.my_branch_id())
+        OR EXISTS (SELECT 1 FROM public.marketing_events e
+                   WHERE e.company_id = p_company_id AND e.branch_id = public.my_branch_id())
+      )
+    );
+$$;
+
+-- ----------------------------------------------------------------------------
+-- 2. canCheckInPromoter no longer grants general event writes
+-- ----------------------------------------------------------------------------
+
+CREATE OR REPLACE FUNCTION public.can_write_events()
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT EXISTS (
+    SELECT 1
+    FROM public.app_users
+    WHERE auth_user_id = auth.uid()
+      AND is_active = TRUE
+      AND (
+        role IN ('system_admin', 'senior_management', 'marketing_manager', 'admin_staff')
+        OR public.perm_on(permissions, 'canManageEvents')
+        OR public.perm_on(permissions, 'canPreliminaryApprove')
+        OR public.perm_on(permissions, 'canFinalApprove')
+      )
+  );
+$$;
+
+-- ----------------------------------------------------------------------------
+-- 3. Read policies
+-- ----------------------------------------------------------------------------
+
+DROP POLICY IF EXISTS companies_staff_read ON public.partner_companies;
+CREATE POLICY companies_staff_read ON public.partner_companies
+  FOR SELECT TO authenticated
+  USING (public.is_active_staff() AND public.can_see_company(id));
+
+DROP POLICY IF EXISTS events_promoter_read ON public.marketing_events;
+CREATE POLICY events_promoter_read ON public.marketing_events
+  FOR SELECT TO authenticated
+  USING (public.promoter_can_see_event(id, company_id));
+
+DROP POLICY IF EXISTS promoters_promoter_read ON public.event_promoters;
+CREATE POLICY promoters_promoter_read ON public.event_promoters
+  FOR SELECT TO authenticated
+  USING (public.promoter_can_see_event_by_id(event_id));
+
+DROP POLICY IF EXISTS perm_promoters_staff_read ON public.permanent_promoters;
+CREATE POLICY perm_promoters_staff_read ON public.permanent_promoters
+  FOR SELECT TO authenticated
+  USING (
+    public.is_hq_staff()
+    OR (public.my_app_role() = 'branch_user' AND branch_id = public.my_branch_id())
+    OR (
+      public.is_promoter()
+      AND (
+        company_id IN (SELECT public.my_company_ids())
+        OR lower(btrim(company_name)) IN (
+          SELECT lower(btrim(c.name)) FROM public.partner_companies c
+          WHERE c.id IN (SELECT public.my_company_ids())
+        )
+        OR (
+          public.my_phone_digits() IS NOT NULL
+          AND regexp_replace(COALESCE(promoter_phone, ''), '[^0-9]', '', 'g') = public.my_phone_digits()
+        )
+      )
+    )
+  );
+
+-- ----------------------------------------------------------------------------
+-- 4. Promoter writes on its own events and its own promoter row
+-- ----------------------------------------------------------------------------
+
+-- Needed because the app saves events with upsert (INSERT ... ON CONFLICT DO UPDATE);
+-- a genuinely new event from a promoter is refused by the trigger below.
+DROP POLICY IF EXISTS events_promoter_upsert_insert ON public.marketing_events;
+CREATE POLICY events_promoter_upsert_insert ON public.marketing_events
+  FOR INSERT TO authenticated
+  WITH CHECK (public.is_promoter() AND company_id IN (SELECT public.my_company_ids()));
+
+DROP POLICY IF EXISTS events_promoter_update ON public.marketing_events;
+CREATE POLICY events_promoter_update ON public.marketing_events
+  FOR UPDATE TO authenticated
+  USING (public.promoter_can_see_event(id, company_id))
+  WITH CHECK (public.promoter_can_see_event(id, company_id));
+
+DROP POLICY IF EXISTS promoters_promoter_insert ON public.event_promoters;
+CREATE POLICY promoters_promoter_insert ON public.event_promoters
+  FOR INSERT TO authenticated
+  WITH CHECK (public.promoter_can_see_event_by_id(event_id));
+
+DROP POLICY IF EXISTS promoters_promoter_update ON public.event_promoters;
+CREATE POLICY promoters_promoter_update ON public.event_promoters
+  FOR UPDATE TO authenticated
+  USING (public.promoter_can_see_event_by_id(event_id))
+  WITH CHECK (public.promoter_can_see_event_by_id(event_id));
+
+-- The trigger functions are SECURITY INVOKER on purpose: current_user is then the caller's
+-- role, so they act only on direct browser calls (role "authenticated"). SECURITY DEFINER
+-- RPCs and the SQL editor run as the table owner and are left alone.
+
+CREATE OR REPLACE FUNCTION public.guard_promoter_event_write()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = public
+AS $$
+DECLARE
+  v_old JSONB;
+  v_new JSONB;
+BEGIN
+  IF current_user <> 'authenticated' OR NOT public.is_promoter() OR public.can_write_events() THEN
+    RETURN NEW;
+  END IF;
+
+  IF TG_OP = 'INSERT' THEN
+    IF NOT EXISTS (SELECT 1 FROM public.marketing_events WHERE id = NEW.id) THEN
+      RAISE EXCEPTION 'PROMOTER_CANNOT_CREATE_EVENTS' USING ERRCODE = '42501';
+    END IF;
+    RETURN NEW;
+  END IF;
+
+  -- UPDATE: everything stays as it was, except the sales figure and promoter extras in notes
+  v_old := public.safe_parse_jsonb(OLD.notes);
+  v_new := public.safe_parse_jsonb(NEW.notes);
+
+  NEW.title := OLD.title;
+  NEW.scope := OLD.scope;
+  NEW.branch_id := OLD.branch_id;
+  NEW.company_id := OLD.company_id;
+  NEW.start_date := OLD.start_date;
+  NEW.end_date := OLD.end_date;
+  NEW.promoter_count := OLD.promoter_count;
+  NEW.target_sales_revenue := OLD.target_sales_revenue;
+  NEW.status := OLD.status;
+  NEW.created_at := OLD.created_at;
+  NEW.actual_sales_revenue := GREATEST(0, COALESCE(NEW.actual_sales_revenue, OLD.actual_sales_revenue));
+
+  IF v_new ? 'promotersExtra' AND OLD.notes IS NOT NULL AND btrim(OLD.notes) LIKE '{%' THEN
+    NEW.notes := (v_old || jsonb_build_object('promotersExtra', v_new->'promotersExtra'))::text;
+  ELSE
+    NEW.notes := OLD.notes;
+  END IF;
+
+  -- Any other columns added later (for example request_number) also stay as they were
+  NEW := jsonb_populate_record(
+    NEW,
+    to_jsonb(OLD) - ARRAY['actual_sales_revenue', 'notes']
+      || jsonb_build_object('actual_sales_revenue', NEW.actual_sales_revenue, 'notes', NEW.notes)
+  );
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_guard_promoter_event_write ON public.marketing_events;
+CREATE TRIGGER trg_guard_promoter_event_write
+  BEFORE INSERT OR UPDATE ON public.marketing_events
+  FOR EACH ROW EXECUTE FUNCTION public.guard_promoter_event_write();
+
+CREATE OR REPLACE FUNCTION public.guard_promoter_row_write()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = public
+AS $$
+DECLARE
+  v_phone TEXT;
+  v_names TEXT[];
+  v_is_mine BOOLEAN;
+BEGIN
+  IF current_user <> 'authenticated' OR NOT public.is_promoter() OR public.can_write_events() THEN
+    RETURN NEW;
+  END IF;
+
+  v_phone := public.my_phone_digits();
+  SELECT ARRAY[lower(btrim(COALESCE(promoter_name, ''))), lower(btrim(COALESCE(name, '')))]
+  INTO v_names
+  FROM public.app_users
+  WHERE auth_user_id = auth.uid() AND is_active = TRUE
+  LIMIT 1;
+
+  v_is_mine :=
+    (v_phone IS NOT NULL AND length(v_phone) >= 8
+       AND regexp_replace(COALESCE(NEW.phone, ''), '[^0-9]', '', 'g') = v_phone)
+    OR (btrim(COALESCE(NEW.name, '')) <> '' AND lower(btrim(NEW.name)) = ANY (v_names));
+
+  IF TG_OP = 'INSERT' THEN
+    -- The app re-sends the whole promoter list: other promoters' rows are skipped quietly
+    IF NOT v_is_mine THEN
+      RETURN NULL;
+    END IF;
+    RETURN NEW;
+  END IF;
+
+  -- UPDATE of its own row: who and which event stay as they were
+  NEW.event_id := OLD.event_id;
+  NEW.name := OLD.name;
+  NEW.phone := OLD.phone;
+  NEW.sales_achieved := GREATEST(0, COALESCE(NEW.sales_achieved, OLD.sales_achieved));
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_guard_promoter_row_write ON public.event_promoters;
+CREATE TRIGGER trg_guard_promoter_row_write
+  BEFORE INSERT OR UPDATE ON public.event_promoters
+  FOR EACH ROW EXECUTE FUNCTION public.guard_promoter_row_write();
+
+-- ----------------------------------------------------------------------------
+-- 5. Attendance: a non-HQ account can only write attendance in its own name
+-- ----------------------------------------------------------------------------
+
+DROP POLICY IF EXISTS attendance_staff_insert ON public.promoter_attendance;
+CREATE POLICY attendance_staff_insert ON public.promoter_attendance
+  FOR INSERT TO authenticated
+  WITH CHECK (
+    public.is_hq_staff()
+    OR public.can_write_events()
+    OR (public.is_active_staff() AND user_id = public.my_app_user_id())
+  );
+
+DROP POLICY IF EXISTS attendance_staff_update ON public.promoter_attendance;
+CREATE POLICY attendance_staff_update ON public.promoter_attendance
+  FOR UPDATE TO authenticated
+  USING (
+    public.is_hq_staff()
+    OR public.can_write_events()
+    OR (public.is_active_staff() AND user_id = public.my_app_user_id())
+  )
+  WITH CHECK (
+    public.is_hq_staff()
+    OR public.can_write_events()
+    OR (public.is_active_staff() AND user_id = public.my_app_user_id())
+  );
+
+CREATE OR REPLACE FUNCTION public.guard_attendance_write()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = public
+AS $$
+DECLARE
+  v_me public.app_users%ROWTYPE;
+  v_company TEXT;
+BEGIN
+  IF current_user <> 'authenticated' OR public.is_hq_staff() OR public.can_write_events() THEN
+    RETURN NEW;
+  END IF;
+
+  SELECT * INTO v_me
+  FROM public.app_users
+  WHERE auth_user_id = auth.uid() AND is_active = TRUE
+  LIMIT 1;
+
+  IF v_me.id IS NULL THEN
+    RAISE EXCEPTION 'NOT_ACTIVE_STAFF' USING ERRCODE = '42501';
+  END IF;
+
+  IF TG_OP = 'UPDATE' AND OLD.user_id IS DISTINCT FROM v_me.id THEN
+    RAISE EXCEPTION 'NOT_YOUR_ATTENDANCE' USING ERRCODE = '42501';
+  END IF;
+
+  -- Stamp the row with the caller's own identity, whatever the browser sent
+  NEW.user_id := v_me.id;
+  NEW.auth_user_id := auth.uid();
+  NEW.promoter_name := COALESCE(NULLIF(btrim(COALESCE(v_me.promoter_name, '')), ''), v_me.name);
+  NEW.promoter_phone := COALESCE(v_me.phone, '');
+  v_company := NULLIF(btrim(COALESCE(v_me.company_name, '')), '');
+  IF v_company IS NOT NULL THEN
+    NEW.company_name := v_company;
+  END IF;
+  NEW.sales_achieved := GREATEST(0, COALESCE(NEW.sales_achieved, 0));
+
+  -- An event link is kept only if the caller can see that event
+  IF NEW.event_id IS NOT NULL AND NOT public.promoter_can_see_event_by_id(NEW.event_id) THEN
+    NEW.event_id := NULL;
+    NEW.event_title := NULL;
+  END IF;
+
+  IF TG_OP = 'UPDATE' THEN
+    NEW.id := OLD.id;
+    NEW.created_at := OLD.created_at;
+    NEW.attendance_date := OLD.attendance_date;
+    NEW.check_in_time := OLD.check_in_time;
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_guard_attendance_write ON public.promoter_attendance;
+CREATE TRIGGER trg_guard_attendance_write
+  BEFORE INSERT OR UPDATE ON public.promoter_attendance
+  FOR EACH ROW EXECUTE FUNCTION public.guard_attendance_write();
+
+-- ----------------------------------------------------------------------------
+-- 6. Function permissions
+-- ----------------------------------------------------------------------------
+
+REVOKE ALL ON FUNCTION
+  public.is_promoter(),
+  public.my_company_ids(),
+  public.my_phone_digits(),
+  public.promoter_can_see_event(UUID, UUID),
+  public.promoter_can_see_event_by_id(UUID),
+  public.can_see_company(UUID),
+  public.guard_promoter_event_write(),
+  public.guard_promoter_row_write(),
+  public.guard_attendance_write()
+FROM PUBLIC, anon;
+
+GRANT EXECUTE ON FUNCTION
+  public.is_promoter(),
+  public.my_company_ids(),
+  public.my_phone_digits(),
+  public.promoter_can_see_event(UUID, UUID),
+  public.promoter_can_see_event_by_id(UUID),
+  public.can_see_company(UUID)
+TO authenticated;
+
+COMMIT;

@@ -6,21 +6,15 @@ import {
   Calendar, 
   ShieldCheck, 
   Camera, 
-  ExternalLink, 
-  TrendingUp, 
   ArrowUpRight,
-  Clock,
   AlertTriangle,
   Flame,
-  MapPin,
   Users,
-  Layers,
   Check,
   X,
   Search,
   Mail,
   Activity,
-  BarChart3,
   Filter,
   ChevronLeft
 } from 'lucide-react';
@@ -105,39 +99,6 @@ export const OverviewView: React.FC = () => {
     });
   }, [branches, selectedGov, branchSearch]);
 
-  // إحصائيات الفئات التسويقية (Class Tiers)
-  const classTierStats = useMemo(() => {
-    const map = new Map<string, { count: number; totalSpaces: number; occupiedSpaces: number }>();
-    filteredBranches.forEach((b) => {
-      const cls = b.classTier || 'Class B';
-      const cap = branchCapacityMap.get(b.id) || { totalSpaces: 6, occupiedSpaces: 0 };
-      const cur = map.get(cls) || { count: 0, totalSpaces: 0, occupiedSpaces: 0 };
-      cur.count += 1;
-      cur.totalSpaces += cap.totalSpaces;
-      cur.occupiedSpaces += cap.occupiedSpaces;
-      map.set(cls, cur);
-    });
-    return Array.from(map.entries()).map(([tier, data]) => ({
-      tier,
-      ...data,
-      occupancyRate: data.totalSpaces > 0 ? Math.round((data.occupiedSpaces / data.totalSpaces) * 100) : 0
-    }));
-  }, [filteredBranches, branchCapacityMap]);
-
-  // إحصائيات المساحات الإعلانية الإجمالية
-  const spaceUtilization = useMemo(() => {
-    let totalSpaces = 0;
-    let occupiedSpaces = 0;
-    filteredBranches.forEach((b) => {
-      const cap = branchCapacityMap.get(b.id) || { totalSpaces: 6, occupiedSpaces: 0 };
-      totalSpaces += cap.totalSpaces;
-      occupiedSpaces += cap.occupiedSpaces;
-    });
-    const rate = totalSpaces > 0 ? Math.round((occupiedSpaces / totalSpaces) * 100) : 0;
-    const photographedSlots = branchSlots.filter(s => Boolean(s.photoUrl)).length;
-    return { totalSpaces, occupiedSpaces, availableSpaces: Math.max(0, totalSpaces - occupiedSpaces), rate, photographedSlots };
-  }, [filteredBranches, branchCapacityMap, branchSlots]);
-
   // إحصائيات الايفينتات (Indoor vs Outdoor) والبروموترز
   const eventsSummary = useMemo(() => {
     const indoorCount = events.filter(e => e.scope === 'internal_branch' || e.eventType === 'indoor_campaign').length;
@@ -193,33 +154,6 @@ export const OverviewView: React.FC = () => {
               </p>
             </div>
           </div>
-
-          {/* أزرار الوصول السريع للعمليات */}
-          <div className="relative z-10 flex flex-wrap items-center gap-2 self-start lg:self-center shrink-0">
-            <button
-              onClick={() => setActiveTab('company_portal')}
-              className="flex items-center gap-2 px-3.5 py-2 text-xs font-bold text-white bg-orange-600 hover:bg-orange-500 rounded-xl transition-colors shadow-sm cursor-pointer"
-            >
-              <ExternalLink className="w-3.5 h-3.5" />
-              <span>بوابة حجز الشركات</span>
-            </button>
-
-            <button
-              onClick={() => setActiveTab('rentals')}
-              className="flex items-center gap-2 px-3.5 py-2 text-xs font-bold text-slate-200 bg-slate-900 hover:bg-slate-800 border border-slate-700 rounded-xl transition-colors cursor-pointer"
-            >
-              <Building2 className="w-3.5 h-3.5 text-orange-400" />
-              <span>إدارة العقود والمساحات</span>
-            </button>
-
-            <button
-              onClick={() => setActiveTab('branches')}
-              className="flex items-center gap-2 px-3.5 py-2 text-xs font-bold text-slate-200 bg-slate-900 hover:bg-slate-800 border border-slate-700 rounded-xl transition-colors cursor-pointer"
-            >
-              <Camera className="w-3.5 h-3.5 text-amber-400" />
-              <span>استوديو الفروع</span>
-            </button>
-          </div>
         </div>
 
         {/* شريط التصفية الجغرافي السريع (Governorate Filter Bar) */}
@@ -266,190 +200,6 @@ export const OverviewView: React.FC = () => {
             </button>
           )}
         </div>
-      </div>
-
-      {/* شبكة مؤشرات الأداء الرئيسية (6 High-Density KPIs) */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-4">
-        
-        {/* 1. الفروع والتغطية */}
-        <div 
-          onClick={() => setActiveTab('branches')} 
-          className="bg-white p-4 rounded-xl border border-slate-200/90 hover:border-orange-400 transition-all cursor-pointer shadow-2xs hover:shadow-md flex flex-col justify-between group"
-        >
-          <div>
-            <div className="flex items-center justify-between mb-2">
-              <span className="text-xs font-bold text-slate-600">الفروع النشطة</span>
-              <div className="w-8 h-8 rounded-lg bg-orange-50 border border-orange-100 flex items-center justify-center text-orange-600 group-hover:bg-orange-600 group-hover:text-white transition-colors">
-                <Store className="w-4 h-4" />
-              </div>
-            </div>
-            <div className="flex items-baseline gap-2">
-              <span className="text-2xl font-extrabold text-slate-900 font-mono tabular-nums">
-                {filteredBranches.length}
-              </span>
-              <span className="text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded font-mono tabular-nums">
-                {filteredBranches.filter(b => !b.status || b.status === 'active').length} يعمل
-              </span>
-            </div>
-          </div>
-          <div className="mt-3 pt-2.5 border-t border-slate-100 flex items-center justify-between text-[11px] text-slate-500">
-            <span>{selectedGov === 'all' ? `${governorateStats.length} محافظات رئيسية` : `محافظة ${selectedGov}`}</span>
-            <ArrowUpRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-orange-600 transition-colors" />
-          </div>
-        </div>
-
-        {/* 2. إشغال المساحات الإعلانية */}
-        <div 
-          onClick={() => setActiveTab('rentals')} 
-          className="bg-white p-4 rounded-xl border border-slate-200/90 hover:border-orange-400 transition-all cursor-pointer shadow-2xs hover:shadow-md flex flex-col justify-between group"
-        >
-          <div>
-            <div className="flex items-center justify-between mb-2">
-              <span className="text-xs font-bold text-slate-600">إشغال المساحات</span>
-              <div className="w-8 h-8 rounded-lg bg-orange-50 border border-orange-100 flex items-center justify-center text-orange-600 group-hover:bg-orange-600 group-hover:text-white transition-colors">
-                <Layers className="w-4 h-4" />
-              </div>
-            </div>
-            <div className="flex items-baseline justify-between">
-              <span className="text-2xl font-extrabold text-slate-900 font-mono tabular-nums">
-                %{spaceUtilization.rate}
-              </span>
-              <span className="text-xs font-mono tabular-nums text-slate-500">
-                {spaceUtilization.occupiedSpaces}/{spaceUtilization.totalSpaces} مساحة
-              </span>
-            </div>
-            <div className="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden mt-2">
-              <div 
-                className="h-full bg-orange-600 rounded-full transition-all duration-500" 
-                style={{ width: `${Math.min(100, spaceUtilization.rate)}%` }}
-              />
-            </div>
-          </div>
-          <div className="mt-2.5 pt-2 border-t border-slate-100 flex items-center justify-between text-[11px] text-slate-500">
-            <span>متاح للحجز: <strong className="text-slate-800 font-mono tabular-nums">{spaceUtilization.availableSpaces}</strong></span>
-            <span className="text-orange-600 font-bold">التسكين</span>
-          </div>
-        </div>
-
-        {/* 3. العقود النشطة والإيرادات */}
-        <div 
-          onClick={() => setActiveTab('rentals')} 
-          className="bg-white p-4 rounded-xl border border-slate-200/90 hover:border-orange-400 transition-all cursor-pointer shadow-2xs hover:shadow-md flex flex-col justify-between group"
-        >
-          <div>
-            <div className="flex items-center justify-between mb-2">
-              <span className="text-xs font-bold text-slate-600">العقود والإيرادات</span>
-              <div className="w-8 h-8 rounded-lg bg-emerald-50 border border-emerald-100 flex items-center justify-center text-emerald-600 group-hover:bg-emerald-600 group-hover:text-white transition-colors">
-                <TrendingUp className="w-4 h-4" />
-              </div>
-            </div>
-            <div className="flex items-baseline gap-2">
-              <span className="text-2xl font-extrabold text-slate-900 font-mono tabular-nums">
-                {stats.activeContracts}
-              </span>
-              <span className="text-xs text-slate-500 font-medium">عقد سارٍ</span>
-            </div>
-          </div>
-          <div className="mt-3 pt-2.5 border-t border-slate-100 flex items-center justify-between text-[11px]">
-            <span className="text-slate-500">إجمالي التعاقدات:</span>
-            <span className="font-mono tabular-nums font-extrabold text-emerald-700">
-              {stats.totalRevenue.toLocaleString('ar-EG')} ج.م
-            </span>
-          </div>
-        </div>
-
-        {/* 4. طلبات الحجز المعلقة */}
-        <div 
-          onClick={() => setActiveTab('rentals')} 
-          className={`bg-white p-4 rounded-xl border transition-all cursor-pointer shadow-2xs hover:shadow-md flex flex-col justify-between group ${
-            stats.pendingBookings > 0 ? 'border-amber-300 bg-amber-50/20' : 'border-slate-200/90 hover:border-orange-400'
-          }`}
-        >
-          <div>
-            <div className="flex items-center justify-between mb-2">
-              <span className="text-xs font-bold text-slate-600">طلبات البوابة</span>
-              <div className={`w-8 h-8 rounded-lg flex items-center justify-center transition-colors ${
-                stats.pendingBookings > 0 
-                  ? 'bg-amber-100 text-amber-700 border border-amber-200' 
-                  : 'bg-slate-100 text-slate-600'
-              }`}>
-                <Clock className="w-4 h-4" />
-              </div>
-            </div>
-            <div className="flex items-baseline gap-2">
-              <span className="text-2xl font-extrabold text-slate-900 font-mono tabular-nums">
-                {stats.pendingBookings}
-              </span>
-              <span className={`text-[11px] font-bold px-1.5 py-0.5 rounded ${
-                stats.pendingBookings > 0 ? 'bg-amber-100 text-amber-800' : 'bg-slate-100 text-slate-600'
-              }`}>
-                {stats.pendingBookings > 0 ? 'قيد المراجعة' : 'مكتملة'}
-              </span>
-            </div>
-          </div>
-          <div className="mt-3 pt-2.5 border-t border-slate-100 flex items-center justify-between text-[11px] text-slate-500">
-            <span>{stats.pendingBookings > 0 ? 'بانتظار قرار الاعتماد' : 'لا توجد طلبات معلقة'}</span>
-            <ArrowUpRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-amber-600" />
-          </div>
-        </div>
-
-        {/* 5. الفعاليات والبروموترز */}
-        <div 
-          onClick={() => setActiveTab('events')} 
-          className="bg-white p-4 rounded-xl border border-slate-200/90 hover:border-orange-400 transition-all cursor-pointer shadow-2xs hover:shadow-md flex flex-col justify-between group"
-        >
-          <div>
-            <div className="flex items-center justify-between mb-2">
-              <span className="text-xs font-bold text-slate-600">الفعاليات والبروموترز</span>
-              <div className="w-8 h-8 rounded-lg bg-orange-50 border border-orange-100 flex items-center justify-center text-orange-600 group-hover:bg-orange-600 group-hover:text-white transition-colors">
-                <Calendar className="w-4 h-4" />
-              </div>
-            </div>
-            <div className="flex items-baseline gap-2">
-              <span className="text-2xl font-extrabold text-slate-900 font-mono tabular-nums">
-                {events.length}
-              </span>
-              <span className="text-xs text-slate-500">فعالية</span>
-              <span className="text-slate-300">·</span>
-              <span className="text-sm font-extrabold text-orange-600 font-mono tabular-nums">
-                {eventsSummary.activePromotersCount}
-              </span>
-              <span className="text-[11px] text-slate-500">بروموتر</span>
-            </div>
-          </div>
-          <div className="mt-3 pt-2.5 border-t border-slate-100 flex items-center justify-between text-[11px] text-slate-500">
-            <span>داخلي: <strong className="font-mono text-slate-800">{eventsSummary.indoorCount}</strong> · خارجي: <strong className="font-mono text-slate-800">{eventsSummary.outdoorCount}</strong></span>
-            <ArrowUpRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-orange-600" />
-          </div>
-        </div>
-
-        {/* 6. مؤشر التفتيش الصيدلي */}
-        <div 
-          onClick={() => setActiveTab('inspection')} 
-          className="bg-white p-4 rounded-xl border border-slate-200/90 hover:border-orange-400 transition-all cursor-pointer shadow-2xs hover:shadow-md flex flex-col justify-between group"
-        >
-          <div>
-            <div className="flex items-center justify-between mb-2">
-              <span className="text-xs font-bold text-slate-600">الامتثال الصيدلي</span>
-              <div className="w-8 h-8 rounded-lg bg-amber-50 border border-amber-100 flex items-center justify-center text-amber-600 group-hover:bg-amber-600 group-hover:text-white transition-colors">
-                <ShieldCheck className="w-4 h-4" />
-              </div>
-            </div>
-            <div className="flex items-baseline gap-2">
-              <span className="text-2xl font-extrabold text-slate-900 font-mono tabular-nums">
-                %{stats.complianceAverage}
-              </span>
-              <span className="text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded font-mono tabular-nums">
-                {inspections.length} جولة
-              </span>
-            </div>
-          </div>
-          <div className="mt-3 pt-2.5 border-t border-slate-100 flex items-center justify-between text-[11px] text-slate-500">
-            <span>معايير هيئة الدواء والتبريد</span>
-            <ArrowUpRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-amber-600" />
-          </div>
-        </div>
-
       </div>
 
       {/* شريط التنبيه التفاعلي للطلبات المعلقة (مع إمكانية الاعتماد المباشر) */}
@@ -515,143 +265,6 @@ export const OverviewView: React.FC = () => {
           </div>
         </div>
       )}
-
-      {/* القسم التحليلي: التوزيع الجغرافي للمحافظات + توزيع الفئات التسويقية (Class Tiers) */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        
-        {/* توزيع الفروع ونسب الإشغال حسب المحافظات */}
-        <div className="lg:col-span-2 bg-white border border-slate-200/90 rounded-2xl p-5 shadow-2xs">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-4 mb-4 border-b border-slate-100">
-            <div>
-              <h2 className="text-sm font-extrabold text-slate-900 flex items-center gap-2">
-                <MapPin className="w-4 h-4 text-orange-600" />
-                <span>خريطة الانتشار الجغرافي ومعدلات إشغال المساحات بالمحافظات</span>
-              </h2>
-              <p className="text-xs text-slate-500 mt-0.5">
-                اضغط على أي محافظة لتصفية لوحة المتابعة وعرض فروعها وتفاصيلها التشغيلية
-              </p>
-            </div>
-            <span className="text-xs font-mono tabular-nums font-bold text-slate-600 bg-slate-100 px-2.5 py-1 rounded-lg self-start sm:self-auto">
-              إجمالي المساحات: {spaceUtilization.occupiedSpaces} مؤجر من {spaceUtilization.totalSpaces}
-            </span>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            {governorateStats.map((gov) => {
-              const isSelected = selectedGov === gov.governorate;
-              return (
-                <div
-                  key={gov.governorate}
-                  onClick={() => setSelectedGov(isSelected ? 'all' : gov.governorate)}
-                  className={`p-3.5 rounded-xl border transition-all cursor-pointer ${
-                    isSelected
-                      ? 'border-orange-500 bg-orange-50/40 ring-1 ring-orange-500/30'
-                      : 'border-slate-200/80 hover:border-orange-300 bg-slate-50/40 hover:bg-white'
-                  }`}
-                >
-                  <div className="flex items-center justify-between mb-2">
-                    <div className="flex items-center gap-2">
-                      <span className="text-xs font-extrabold text-slate-900">{gov.governorate}</span>
-                      <span className="text-[11px] font-mono tabular-nums font-bold text-orange-800 bg-orange-100/80 px-2 py-0.5 rounded-md">
-                        {gov.count} فرع
-                      </span>
-                    </div>
-                    <span className="text-xs font-mono tabular-nums font-extrabold text-slate-800">
-                      إشغال %{gov.occupancyRate}
-                    </span>
-                  </div>
-
-                  <div className="w-full h-2 bg-slate-200/80 rounded-full overflow-hidden mb-2">
-                    <div
-                      className={`h-full rounded-full transition-all duration-500 ${
-                        gov.occupancyRate >= 70
-                          ? 'bg-emerald-600'
-                          : gov.occupancyRate >= 40
-                          ? 'bg-orange-500'
-                          : 'bg-amber-500'
-                      }`}
-                      style={{ width: `${Math.min(100, gov.occupancyRate)}%` }}
-                    />
-                  </div>
-
-                  <div className="flex items-center justify-between text-[11px] text-slate-500 font-mono tabular-nums">
-                    <span>المساحات المؤجرة: <strong className="text-slate-800">{gov.occupiedSpaces}</strong> / {gov.totalSpaces}</span>
-                    <span>متاح: <strong className="text-emerald-700">{Math.max(0, gov.totalSpaces - gov.occupiedSpaces)}</strong></span>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* توزيع الفئات التسويقية (Class Tiers Breakdown) */}
-        <div className="bg-white border border-slate-200/90 rounded-2xl p-5 shadow-2xs flex flex-col justify-between">
-          <div>
-            <div className="flex items-center justify-between pb-4 mb-4 border-b border-slate-100">
-              <div>
-                <h2 className="text-sm font-extrabold text-slate-900 flex items-center gap-2">
-                  <BarChart3 className="w-4 h-4 text-orange-600" />
-                  <span>تصنيف الفئات التسويقية (Classes)</span>
-                </h2>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  توزيع الفروع حسب القوة البيعية والكثافة
-                </p>
-              </div>
-              <button
-                onClick={() => setActiveTab('branches')}
-                className="text-xs font-bold text-orange-700 hover:text-orange-900 cursor-pointer"
-              >
-                تعديل الفئات
-              </button>
-            </div>
-
-            <div className="space-y-3">
-              {classTierStats.map((item) => {
-                const badgeStyle =
-                  item.tier === 'Class A+'
-                    ? 'bg-orange-600 text-white'
-                    : item.tier === 'Class A'
-                    ? 'bg-amber-500 text-white'
-                    : item.tier === 'Class B'
-                    ? 'bg-slate-800 text-white'
-                    : 'bg-slate-200 text-slate-800';
-
-                return (
-                  <div key={item.tier} className="p-3 rounded-xl border border-slate-100 bg-slate-50/60">
-                    <div className="flex items-center justify-between mb-1.5">
-                      <div className="flex items-center gap-2">
-                        <span className={`text-[11px] font-mono font-extrabold px-2 py-0.5 rounded ${badgeStyle}`}>
-                          {item.tier}
-                        </span>
-                        <span className="text-xs font-bold text-slate-800 font-mono tabular-nums">
-                          {item.count} فرع
-                        </span>
-                      </div>
-                      <span className="text-xs font-mono tabular-nums font-bold text-slate-600">
-                        {item.occupiedSpaces}/{item.totalSpaces} مساحة (%{item.occupancyRate})
-                      </span>
-                    </div>
-                    <div className="w-full h-1.5 bg-slate-200 rounded-full overflow-hidden">
-                      <div
-                        className="h-full bg-orange-600 rounded-full"
-                        style={{ width: `${Math.min(100, item.occupancyRate)}%` }}
-                      />
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-
-          <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
-            <span>المساحات الموثقة بالصور:</span>
-            <span className="font-mono tabular-nums font-bold text-slate-900">
-              {spaceUtilization.photographedSlots} من {branchSlots.length} مساحة مسجلة
-            </span>
-          </div>
-        </div>
-
-      </div>
 
       {/* القسم التشغيلي الأوسط: دليل الفروع السريع والجاهزية + الايفينتات والبروموترز */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">

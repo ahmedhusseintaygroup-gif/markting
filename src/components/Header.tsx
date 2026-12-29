@@ -3,19 +3,14 @@ import { useApp, AppTab } from '../context/AppContext';
 import { 
   Menu, 
   Search, 
-  ExternalLink, 
   Bell, 
-  Camera, 
   ShieldCheck, 
   Building2, 
   Store, 
   Sparkles,
   Flame,
   ChevronDown,
-  X,
-  UploadCloud,
-  RefreshCw,
-  CheckCircle2
+  X
 } from 'lucide-react';
 
 interface HeaderProps {
@@ -33,20 +28,11 @@ export const Header: React.FC<HeaderProps> = ({
     stats, 
     branches, 
     setSelectedBranchId, 
-    syncAllToSupabase, 
-    isSyncingToCloud,
     currentUser
   } = useApp();
   const [searchQuery, setSearchQuery] = useState('');
   const [showSearchResults, setShowSearchResults] = useState(false);
   const [showAlertsPopover, setShowAlertsPopover] = useState(false);
-  const [syncNotice, setSyncNotice] = useState<string | null>(null);
-
-  const handleGlobalSync = async () => {
-    const res = await syncAllToSupabase();
-    setSyncNotice(res.message);
-    setTimeout(() => setSyncNotice(null), 4500);
-  };
 
   const getTabTitle = (tab: AppTab) => {
     switch (tab) {
@@ -201,51 +187,6 @@ export const Header: React.FC<HeaderProps> = ({
             
             {currentUser?.role !== 'company_promoter' && currentUser?.role !== 'branch_user' && (
               <>
-                {/* زر مزامنة كافة البيانات والصور سحابياً */}
-                <button
-                  onClick={handleGlobalSync}
-                  disabled={isSyncingToCloud}
-                  className="hidden lg:flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-emerald-950 bg-emerald-50 hover:bg-emerald-100 rounded-xl transition-colors border border-emerald-200 disabled:opacity-60 cursor-pointer"
-                  title="مزامنة ورفع كافة البيانات والصور (9 جداول) إلى قاعدة بيانات Supabase"
-                >
-                  {isSyncingToCloud ? (
-                    <RefreshCw className="w-3.5 h-3.5 text-emerald-700 animate-spin" />
-                  ) : (
-                    <UploadCloud className="w-3.5 h-3.5 text-emerald-700" />
-                  )}
-                  <span>{isSyncingToCloud ? 'جاري المزامنة...' : 'رفع للسحابة'}</span>
-                </button>
-
-                {/* زر فتح استوديو التصوير والتسكين */}
-                <button
-                  onClick={() => setActiveTab('branches')}
-                  className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-orange-950 bg-orange-100/80 hover:bg-orange-200/90 rounded-xl transition-colors border border-orange-200"
-                  title="تصوير الواجهات والأرفف وتسكين العقود"
-                >
-                  <Camera className="w-3.5 h-3.5 text-orange-700" />
-                  <span>استوديو التصوير</span>
-                </button>
-
-                {/* زر بوابة الشركات باللون البرتقالي الغامق */}
-                <button
-                  onClick={() => setActiveTab('company_portal')}
-                  className={`flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3.5 py-1.5 sm:py-2 text-xs font-bold rounded-xl transition-all shadow-md shrink-0 ${
-                    activeTab === 'company_portal'
-                      ? 'bg-gradient-to-r from-orange-700 via-orange-600 to-amber-600 text-white ring-2 ring-orange-400/50 shadow-orange-950/40'
-                      : 'bg-gradient-to-r from-orange-700 via-orange-600 to-amber-600 hover:from-orange-800 hover:via-orange-700 hover:to-amber-700 text-white shadow-orange-950/30'
-                  }`}
-                  title="بوابة الحجز المباشر لشركات الأدوية والتجميل"
-                >
-                  <ExternalLink className="w-3.5 h-3.5 text-amber-200 shrink-0" />
-                  <span className="hidden sm:inline">بوابة حجز الشركات</span>
-                  <span className="sm:hidden">الحجز</span>
-                  {stats.pendingBookings > 0 && (
-                    <span className="bg-amber-300 text-slate-950 text-[10px] px-1.5 py-0.2 rounded font-mono font-extrabold animate-pulse">
-                      {stats.pendingBookings}
-                    </span>
-                  )}
-                </button>
-
                 {/* جرس التنبيهات مع شارة الطلبات المعلقة */}
                 <div className="relative">
                   <button
@@ -343,12 +284,6 @@ export const Header: React.FC<HeaderProps> = ({
         </div>
       </div>
 
-      {syncNotice && (
-        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 bg-slate-950 text-white px-5 py-3 rounded-2xl shadow-2xl border border-emerald-500/40 flex items-center gap-3 text-xs font-bold">
-          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-          <span>{syncNotice}</span>
-        </div>
-      )}
     </header>
   );
 };

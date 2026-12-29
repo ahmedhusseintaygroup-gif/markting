@@ -60,7 +60,59 @@ interface RecentRequestSummary {
 }
 
 const RECENT_REQUESTS_STORAGE_KEY = 'tay_recent_event_requests_v1';
-const MAX_INDOOR_BRANCHES = 6;
+const MAX_ALEXANDRIA_INDOOR_BRANCHES = 6;
+const MAX_INDOOR_DAYS_PER_BRANCH = 5;
+
+const normalizeArabicText = (val?: string | null): string =>
+  (val || '').trim().toLowerCase().replace(/[أإآ]/g, 'ا').replace(/\s+/g, ' ');
+
+const isAlexandriaBranch = (branch?: { governorate?: string } | null): boolean =>
+  normalizeArabicText(branch?.governorate).includes('اسكندرية');
+
+const parseIsoUtcMs = (dateStr: string): number | null => {
+  const parts = (dateStr || '').split('-').map(Number);
+  if (parts.length !== 3 || parts.some(n => !Number.isFinite(n))) return null;
+  const [y, m, d] = parts;
+  return Date.UTC(y, m - 1, d);
+};
+
+const formatIsoUtc = (ms: number): string => {
+  const dt = new Date(ms);
+  const y = dt.getUTCFullYear();
+  const m = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(dt.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+};
+
+const getInclusiveDaysCount = (startStr: string, endStr: string): number => {
+  const sMs = parseIsoUtcMs(startStr);
+  const eMs = parseIsoUtcMs(endStr || startStr);
+  if (sMs === null || eMs === null) return 1;
+  if (eMs < sMs) return 1;
+  return Math.floor((eMs - sMs) / 86400000) + 1;
+};
+
+const addDaysToIsoDate = (dateStr: string, daysToAdd: number): string => {
+  const ms = parseIsoUtcMs(dateStr);
+  if (ms === null) return dateStr;
+  return formatIsoUtc(ms + daysToAdd * 86400000);
+};
+
+const clampEndDateForIndoor = (startStr: string, endStr: string): string => {
+  if (!startStr) return endStr;
+  if (!endStr || endStr < startStr) return startStr;
+  if (getInclusiveDaysCount(startStr, endStr) > MAX_INDOOR_DAYS_PER_BRANCH) {
+    return addDaysToIsoDate(startStr, MAX_INDOOR_DAYS_PER_BRANCH - 1);
+  }
+  return endStr;
+};
+
+const getMonthsForRange = (startStr: string, endStr: string): string[] => {
+  const months = new Set<string>();
+  if (startStr && startStr.length >= 7) months.add(startStr.slice(0, 7));
+  if (endStr && endStr.length >= 7) months.add(endStr.slice(0, 7));
+  return Array.from(months);
+};
 
 // دالة مساعدة للتحقق من قاعدة يوم 22 للشهر السابق لتاريخ بداية محدد
 const evaluateDay22Rule = (
@@ -145,7 +197,9 @@ export const ExternalEventBookingView: React.FC<ExternalEventBookingViewProps> =
   );
   const [bookingYear, setBookingYear] = useState<number>(2027);
   const [startDate, setStartDate] = useState<string>('2027-01-10');
-  const [endDate, setEndDate] = useState<string>('2027-01-16');
+  const [endDate, setEndDate] = useState<string>(() =>
+    initialScope === 'outdoor_campaign' ? '2027-01-16' : '2027-01-14'
+  );
   const [bookingDate, setBookingDate] = useState<string>(todayInCairo());
   const [promoterCount, setPromoterCount] = useState<number>(
     initialScope === 'outdoor_campaign' ? 4 : 2
@@ -166,7 +220,7 @@ export const ExternalEventBookingView: React.FC<ExternalEventBookingViewProps> =
     Record<string, BranchDateSchedule>
   >(() =>
     branches[0]?.id
-      ? { [branches[0].id]: { startDate: '2027-01-10', endDate: '2027-01-16' } }
+      ? { [branches[0].id]: { startDate: '2027-01-10', endDate: '2027-01-14' } }
       : {}
   );
   const [branchSearch, setBranchSearch] = useState<string>('');
@@ -250,13 +304,22 @@ export const ExternalEventBookingView: React.FC<ExternalEventBookingViewProps> =
     }
   }, [companies, selectedCompanyId]);
 
-  // مزامنة معرفات الفروع المختارة إذا تم تحديثها من السحابة (استبدال br-XXX بـ UUID)
+  // مزامنة معرفات الفروع المختارة إذا تم تحديثها من السحابة (مع احترام حد الإسكندرية 6 فروع فقط)
   useEffect(() => {
     if (branches.length === 0) return;
     setIndoorBranchIds(prev => {
-      const validIds = prev.filter(id => branches.some(b => b.id === id)).slice(0, MAX_INDOOR_BRANCHES);
-      if (validIds.length === prev.length) return prev;
-      if (validIds.length > 0) return validIds;
+      const validIds = prev.filter(id => branches.some(b => b.id === id));
+      let alexUsed = 0;
+      const cappedIds = validIds.filter(id => {
+        const br = branches.find(b => b.id === id);
+        if (isAlexandriaBranch(br)) {
+          if (alexUsed >= MAX_ALEXANDRIA_INDOOR_BRANCHES) return false;
+          alexUsed += 1;
+        }
+        return true;
+      });
+      if (cappedIds.length === prev.length) return prev;
+      if (cappedIds.length > 0) return cappedIds;
       return branches[0]?.id ? [branches[0].id] : [];
     });
   }, [branches]);
@@ -273,14 +336,15 @@ export const ExternalEventBookingView: React.FC<ExternalEventBookingViewProps> =
     ]).finally(() => setIsRefreshingTrack(false));
   }, [initialTrackCode, refreshAvailability]);
 
-  // ضمان مزامنة الفروع المختارة مع جدول مواعيدها
+  // ضمان مزامنة الفروع المختارة مع جدول مواعيدها (بحد أقصى 5 أيام للفرع)
   useEffect(() => {
+    const safeDefaultEnd = clampEndDateForIndoor(startDate, endDate);
     setIndoorBranchSchedules(prev => {
       let changed = false;
       const next = { ...prev };
       for (const bId of indoorBranchIds) {
         if (!next[bId]) {
-          next[bId] = { startDate, endDate };
+          next[bId] = { startDate, endDate: safeDefaultEnd };
           changed = true;
         }
       }
@@ -296,6 +360,7 @@ export const ExternalEventBookingView: React.FC<ExternalEventBookingViewProps> =
       setCampaignType('عروض وحملات ترويجية داخل الصيدلية (Indoor)');
       setPromoterCount(2);
       setTargetSales(110000);
+      setEndDate(prev => clampEndDateForIndoor(startDate, prev));
     } else {
       setCampaignType('قافلة طبية وجناح خارجي (Outdoor)');
       setPromoterCount(4);
@@ -331,6 +396,10 @@ export const ExternalEventBookingView: React.FC<ExternalEventBookingViewProps> =
     });
   }, [branches, branchSearch, branchGovFilter, branchClassFilter]);
 
+  const selectedAlexandriaCount = useMemo(() => {
+    return indoorBranchIds.filter(id => isAlexandriaBranch(branches.find(b => b.id === id))).length;
+  }, [indoorBranchIds, branches]);
+
   const toggleIndoorBranch = (branchId: string) => {
     setFormError(null);
     if (indoorBranchIds.includes(branchId)) {
@@ -338,47 +407,55 @@ export const ExternalEventBookingView: React.FC<ExternalEventBookingViewProps> =
       setIndoorBranchIds(prev => prev.filter(id => id !== branchId));
       return;
     }
-    if (indoorBranchIds.length >= MAX_INDOOR_BRANCHES) {
+    const targetBranch = branches.find(b => b.id === branchId);
+    if (isAlexandriaBranch(targetBranch) && selectedAlexandriaCount >= MAX_ALEXANDRIA_INDOOR_BRANCHES) {
       setBranchLimitNotice(
-        `الحد الأقصى لحجز الفروع هو ${MAX_INDOOR_BRANCHES} فروع في الإجمالي لكل طلب. يمكنك إلغاء تحديد فرع أولاً لاختيار فرع بديل، أو إرسال طلب جديد للفروع الإضافية.`
+        `الحد الأقصى لحجز فروع الإسكندرية هو ${MAX_ALEXANDRIA_INDOOR_BRANCHES} فروع فقط في الطلب، أما باقي المحافظات فالعدد مفتوح.`
       );
       return;
     }
     setBranchLimitNotice(null);
-    setIndoorBranchIds(prev =>
-      prev.includes(branchId) || prev.length >= MAX_INDOOR_BRANCHES ? prev : [...prev, branchId]
-    );
+    const safeDefaultEnd = clampEndDateForIndoor(startDate, endDate);
+    setIndoorBranchIds(prev => (prev.includes(branchId) ? prev : [...prev, branchId]));
     setIndoorBranchSchedules(curr => ({
       ...curr,
-      [branchId]: curr[branchId] || { startDate, endDate }
+      [branchId]: curr[branchId] || { startDate, endDate: safeDefaultEnd }
     }));
   };
 
   const selectAllFilteredIndoorBranches = () => {
     setFormError(null);
-    const remaining = Math.max(0, MAX_INDOOR_BRANCHES - indoorBranchIds.length);
-    const candidates = filteredBranches.map(b => b.id).filter(id => !indoorBranchIds.includes(id));
-    if (candidates.length === 0) return;
-    if (remaining === 0) {
+    const candidateBranches = filteredBranches.filter(b => !indoorBranchIds.includes(b.id));
+    if (candidateBranches.length === 0) return;
+
+    const remainingAlex = Math.max(0, MAX_ALEXANDRIA_INDOOR_BRANCHES - selectedAlexandriaCount);
+    const nonAlexIds = candidateBranches.filter(b => !isAlexandriaBranch(b)).map(b => b.id);
+    const alexCandidates = candidateBranches.filter(b => isAlexandriaBranch(b)).map(b => b.id);
+    const alexToAdd = alexCandidates.slice(0, remainingAlex);
+    const toAdd = [...nonAlexIds, ...alexToAdd];
+
+    if (toAdd.length === 0 && alexCandidates.length > 0) {
       setBranchLimitNotice(
-        `الحد الأقصى لحجز الفروع هو ${MAX_INDOOR_BRANCHES} فروع في الإجمالي لكل طلب. يمكنك إلغاء تحديد فرع لاختيار غيره، أو إرسال طلب جديد للفروع الإضافية.`
+        `الحد الأقصى لحجز فروع الإسكندرية هو ${MAX_ALEXANDRIA_INDOOR_BRANCHES} فروع فقط في الطلب، أما باقي المحافظات فالعدد مفتوح.`
       );
       return;
     }
-    const toAdd = candidates.slice(0, remaining);
-    if (candidates.length > remaining) {
+
+    if (alexCandidates.length > remainingAlex) {
       setBranchLimitNotice(
-        `الحد الأقصى لحجز الفروع هو ${MAX_INDOOR_BRANCHES} فروع في الإجمالي لكل طلب، لذا تم استكمال الاختيار حتى ${MAX_INDOOR_BRANCHES} فروع فقط. لحجز فروع إضافية يمكنك إرسال طلب جديد.`
+        `تم تحديد كافة فروع المحافظات الأخرى مع الالتزام بالحد الأقصى لفروع الإسكندرية (${MAX_ALEXANDRIA_INDOOR_BRANCHES} فروع فقط).`
       );
     } else {
       setBranchLimitNotice(null);
     }
-    setIndoorBranchIds(prev => Array.from(new Set([...prev, ...toAdd])).slice(0, MAX_INDOOR_BRANCHES));
+
+    const safeDefaultEnd = clampEndDateForIndoor(startDate, endDate);
+    setIndoorBranchIds(prev => Array.from(new Set([...prev, ...toAdd])));
     setIndoorBranchSchedules(curr => {
       const next = { ...curr };
       toAdd.forEach(id => {
         if (!next[id]) {
-          next[id] = { startDate, endDate };
+          next[id] = { startDate, endDate: safeDefaultEnd };
         }
       });
       return next;
@@ -390,14 +467,18 @@ export const ExternalEventBookingView: React.FC<ExternalEventBookingViewProps> =
     setIndoorBranchIds([]);
   };
 
-  // تحديث تاريخ بداية أو نهاية فرع محدد
+  // تحديث تاريخ بداية أو نهاية فرع محدد (بحد أقصى 5 أيام للفرع الواحد)
   const updateSingleBranchSchedule = (
     branchId: string,
     field: 'startDate' | 'endDate',
     value: string
   ) => {
+    let clampedNotice = false;
     setIndoorBranchSchedules(prev => {
-      const current = prev[branchId] || { startDate, endDate };
+      const current = prev[branchId] || {
+        startDate,
+        endDate: clampEndDateForIndoor(startDate, endDate)
+      };
       const updated: BranchDateSchedule = { ...current, [field]: value };
       if (field === 'startDate' && updated.endDate < value) {
         updated.endDate = value;
@@ -405,11 +486,21 @@ export const ExternalEventBookingView: React.FC<ExternalEventBookingViewProps> =
       if (field === 'endDate' && value < updated.startDate) {
         updated.endDate = updated.startDate;
       }
+      const clampedEnd = clampEndDateForIndoor(updated.startDate, updated.endDate);
+      if (clampedEnd !== updated.endDate) {
+        updated.endDate = clampedEnd;
+        clampedNotice = true;
+      }
       return {
         ...prev,
         [branchId]: updated
       };
     });
+    if (clampedNotice) {
+      setBranchLimitNotice(
+        `أقصى مدة حجز مسموحة للفرع الواحد هي ${MAX_INDOOR_DAYS_PER_BRANCH} أيام فقط، تم ضبط تاريخ النهاية تلقائياً.`
+      );
+    }
   };
 
   // تغيير سنة الحجز (مثلاً 2026 أو 2027 أو 2028) وتحديث تواريخ الإيفينت والفروع المختارة تلقائياً
@@ -424,18 +515,24 @@ export const ExternalEventBookingView: React.FC<ExternalEventBookingViewProps> =
     };
 
     const nextStart = shiftDateYear(startDate, '01-10');
-    const nextEnd = shiftDateYear(endDate, '01-16');
+    const rawNextEnd = shiftDateYear(endDate, '01-14');
+    const nextEnd =
+      selectedScope === 'internal_branch'
+        ? clampEndDateForIndoor(nextStart, rawNextEnd)
+        : rawNextEnd < nextStart
+        ? nextStart
+        : rawNextEnd;
     setStartDate(nextStart);
-    setEndDate(nextEnd < nextStart ? nextStart : nextEnd);
+    setEndDate(nextEnd);
 
     setIndoorBranchSchedules(prev => {
       const next: Record<string, BranchDateSchedule> = {};
       Object.entries(prev).forEach(([bId, sched]) => {
         const bStart = shiftDateYear(sched.startDate, '01-10');
-        const bEnd = shiftDateYear(sched.endDate, '01-16');
+        const bEnd = shiftDateYear(sched.endDate, '01-14');
         next[bId] = {
           startDate: bStart,
-          endDate: bEnd < bStart ? bStart : bEnd
+          endDate: clampEndDateForIndoor(bStart, bEnd)
         };
       });
       return next;
@@ -444,7 +541,10 @@ export const ExternalEventBookingView: React.FC<ExternalEventBookingViewProps> =
 
   // تطبيق التاريخ الافتراضي على جميع الفروع المختارة دفعة واحدة
   const applyDefaultDatesToAllSelectedBranches = () => {
-    const safeEnd = endDate < startDate ? startDate : endDate;
+    const safeEnd = clampEndDateForIndoor(startDate, endDate);
+    if (safeEnd !== endDate) {
+      setEndDate(safeEnd);
+    }
     setIndoorBranchSchedules(prev => {
       const next = { ...prev };
       indoorBranchIds.forEach(bId => {
@@ -460,14 +560,73 @@ export const ExternalEventBookingView: React.FC<ExternalEventBookingViewProps> =
       .map(id => branches.find(b => b.id === id))
       .filter((b): b is NonNullable<typeof b> => Boolean(b))
       .map(b => {
-        const sched = indoorBranchSchedules[b.id] || { startDate, endDate };
+        const sched = indoorBranchSchedules[b.id] || {
+          startDate,
+          endDate: clampEndDateForIndoor(startDate, endDate)
+        };
+        const rowStart = sched.startDate || startDate;
+        const rowEnd = clampEndDateForIndoor(rowStart, sched.endDate || endDate);
         return {
           branch: b,
-          startDate: sched.startDate || startDate,
-          endDate: sched.endDate || endDate
+          startDate: rowStart,
+          endDate: rowEnd,
+          durationDays: getInclusiveDaysCount(rowStart, rowEnd)
         };
       });
   }, [indoorBranchIds, branches, indoorBranchSchedules, startDate, endDate]);
+
+  // كشف تكرار حجز نفس الفرع لنفس الشركة في نفس الشهر (عند توفر سجل الفعاليات)
+  const duplicateCompanyBranchMonthMap = useMemo(() => {
+    const map = new Map<string, string>();
+    if (selectedScope !== 'internal_branch' || events.length === 0) return map;
+
+    const chosenExisting =
+      companyMode === 'existing' ? companies.find(c => c.id === selectedCompanyId) : undefined;
+    const effCompId = chosenExisting?.id || '';
+    const effCompNameNorm = normalizeArabicText(chosenExisting ? chosenExisting.name : newCompanyName);
+    if (!effCompId && !effCompNameNorm) return map;
+
+    selectedIndoorBranchRows.forEach(row => {
+      const rowMonths = getMonthsForRange(row.startDate, row.endDate);
+      const rowBranchNameNorm = normalizeArabicText(row.branch.name);
+
+      const conflict = events.find(ev => {
+        if (ev.scope !== 'internal_branch') return false;
+        if (ev.approvalStatus === 'rejected') return false;
+
+        const sameCompany =
+          (effCompId && ev.companyId === effCompId) ||
+          (effCompNameNorm && normalizeArabicText(ev.companyName) === effCompNameNorm);
+        if (!sameCompany) return false;
+
+        const sameBranch =
+          ev.branchId === row.branch.id ||
+          (rowBranchNameNorm && normalizeArabicText(ev.branchName) === rowBranchNameNorm);
+        if (!sameBranch) return false;
+
+        const evMonths = getMonthsForRange(ev.startDate, ev.endDate || ev.startDate);
+        return rowMonths.some(m => evMonths.includes(m));
+      });
+
+      if (conflict) {
+        const conflictMonth =
+          getMonthsForRange(conflict.startDate, conflict.endDate || conflict.startDate).find(m =>
+            rowMonths.includes(m)
+          ) || rowMonths[0];
+        map.set(row.branch.id, conflictMonth || '');
+      }
+    });
+
+    return map;
+  }, [
+    selectedScope,
+    events,
+    companyMode,
+    companies,
+    selectedCompanyId,
+    newCompanyName,
+    selectedIndoorBranchRows
+  ]);
 
   // حساب الفترات المحجوزة مسبقاً لكل فرع (دون كشف أسماء الشركات أو بياناتها الخاصة لحماية الخصوصية)
   const branchBusyRangesMap = useMemo(() => {
@@ -578,6 +737,16 @@ export const ExternalEventBookingView: React.FC<ExternalEventBookingViewProps> =
       return;
     }
     const safeEnd = rebookEndDate && rebookEndDate >= rebookStartDate ? rebookEndDate : rebookStartDate;
+
+    if (
+      rebookTargetEvent.scope === 'internal_branch' &&
+      getInclusiveDaysCount(rebookStartDate, safeEnd) > MAX_INDOOR_DAYS_PER_BRANCH
+    ) {
+      setRebookError(
+        `أقصى مدة حجز مسموحة للفرع الواحد هي ${MAX_INDOOR_DAYS_PER_BRANCH} أيام فقط.`
+      );
+      return;
+    }
 
     const isSameBranch =
       chosenBranch.id === rebookTargetEvent.branchId ||
@@ -716,11 +885,33 @@ export const ExternalEventBookingView: React.FC<ExternalEventBookingViewProps> =
       return;
     }
 
-    if (!isOutdoor && selectedIndoorBranchRows.length > MAX_INDOOR_BRANCHES) {
-      setFormError(
-        `الحد الأقصى لحجز الفروع هو ${MAX_INDOOR_BRANCHES} فروع في الإجمالي لكل طلب. يرجى تقليل الفروع المختارة إلى ${MAX_INDOOR_BRANCHES} فروع كحد أقصى.`
+    if (!isOutdoor) {
+      const alexCount = selectedIndoorBranchRows.filter(r => isAlexandriaBranch(r.branch)).length;
+      if (alexCount > MAX_ALEXANDRIA_INDOOR_BRANCHES) {
+        setFormError(
+          `الحد الأقصى لحجز فروع الإسكندرية هو ${MAX_ALEXANDRIA_INDOOR_BRANCHES} فروع فقط في الطلب، أما باقي المحافظات فالعدد مفتوح.`
+        );
+        return;
+      }
+
+      const overDurationBranch = selectedIndoorBranchRows.find(
+        r => getInclusiveDaysCount(r.startDate, r.endDate) > MAX_INDOOR_DAYS_PER_BRANCH
       );
-      return;
+      if (overDurationBranch) {
+        setFormError(
+          `أقصى مدة حجز مسموحة للفرع الواحد هي ${MAX_INDOOR_DAYS_PER_BRANCH} أيام فقط (تم تجاوز المدة في ${overDurationBranch.branch.name}).`
+        );
+        return;
+      }
+
+      if (duplicateCompanyBranchMonthMap.size > 0) {
+        const firstEntry = Array.from(duplicateCompanyBranchMonthMap.entries())[0];
+        const dupRow = selectedIndoorBranchRows.find(r => r.branch.id === firstEntry[0]);
+        setFormError(
+          `لا يجوز حجز نفس الفرع لنفس الشركة مرتين في نفس الشهر (${dupRow?.branch.name || ''}${firstEntry[1] ? ` — شهر ${firstEntry[1]}` : ''}).`
+        );
+        return;
+      }
     }
 
     if (isOutdoor && (!startDate || (endDate && endDate < startDate))) {
@@ -2254,21 +2445,24 @@ export const ExternalEventBookingView: React.FC<ExternalEventBookingViewProps> =
                         </div>
 
                         <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-xs font-extrabold px-3 py-1 rounded-full shadow-2xs bg-emerald-700 text-white">
+                            تم اختيار {indoorBranchIds.length} فرع
+                          </span>
                           <span
                             className={`text-xs font-extrabold px-3 py-1 rounded-full shadow-2xs ${
-                              indoorBranchIds.length >= MAX_INDOOR_BRANCHES
+                              selectedAlexandriaCount >= MAX_ALEXANDRIA_INDOOR_BRANCHES
                                 ? 'bg-amber-600 text-white'
-                                : 'bg-emerald-700 text-white'
+                                : 'bg-white text-emerald-900 border border-emerald-300'
                             }`}
                           >
-                            تم اختيار {indoorBranchIds.length} من {MAX_INDOOR_BRANCHES} فروع
+                            الإسكندرية: {selectedAlexandriaCount}/{MAX_ALEXANDRIA_INDOOR_BRANCHES}
                           </span>
                           <button
                             type="button"
                             onClick={selectAllFilteredIndoorBranches}
                             className="px-2.5 py-1 rounded-lg bg-white hover:bg-emerald-100 text-emerald-800 border border-emerald-300 text-[11px] font-bold transition-colors cursor-pointer"
                           >
-                            تحديد المعروض (حتى {MAX_INDOOR_BRANCHES})
+                            تحديد المعروض
                           </button>
                           {indoorBranchIds.length > 0 && (
                             <button
@@ -2282,28 +2476,26 @@ export const ExternalEventBookingView: React.FC<ExternalEventBookingViewProps> =
                         </div>
                       </div>
 
-                      {/* رسالة توضيحية دائمة حول الحد الأقصى لعدد الفروع في الطلب */}
+                      {/* رسالة توضيحية دائمة حول قواعد وضوابط حجز الفروع */}
                       <div
                         className={`rounded-xl border px-3.5 py-2.5 flex items-start gap-2 text-xs font-bold ${
-                          indoorBranchIds.length >= MAX_INDOOR_BRANCHES
+                          selectedAlexandriaCount >= MAX_ALEXANDRIA_INDOOR_BRANCHES
                             ? 'bg-amber-50 border-amber-300 text-amber-950'
                             : 'bg-white/90 border-emerald-200 text-emerald-950'
                         }`}
                       >
                         <AlertCircle
                           className={`w-4 h-4 shrink-0 mt-0.5 ${
-                            indoorBranchIds.length >= MAX_INDOOR_BRANCHES
+                            selectedAlexandriaCount >= MAX_ALEXANDRIA_INDOOR_BRANCHES
                               ? 'text-amber-600'
                               : 'text-emerald-700'
                           }`}
                         />
                         <div className="space-y-0.5 leading-relaxed">
                           <p>
-                            تنويه: الحد الأقصى لحجز الفروع هو{' '}
-                            <strong className="font-mono">{MAX_INDOOR_BRANCHES}</strong> فروع في الإجمالي لكل طلب.
-                            {indoorBranchIds.length >= MAX_INDOOR_BRANCHES
-                              ? ' لقد وصلت للحد الأقصى المسموح به — ألغِ تحديد فرع لاختيار آخر، أو أرسل طلباً جديداً للفروع الإضافية.'
-                              : ` يمكنك اختيار ${MAX_INDOOR_BRANCHES - indoorBranchIds.length} فرع إضافي في هذا الطلب، ولحجز أكثر من ${MAX_INDOOR_BRANCHES} فروع يرجى إرسال طلب جديد.`}
+                            ضوابط الحجز: أقصى عدد لفروع <strong>الإسكندرية</strong> هو{' '}
+                            <strong className="font-mono">{MAX_ALEXANDRIA_INDOOR_BRANCHES}</strong> فروع (باقي المحافظات مفتوحة بدون حد أقصى)، وأقصى مدة للفرع الواحد{' '}
+                            <strong className="font-mono">{MAX_INDOOR_DAYS_PER_BRANCH} أيام</strong>، ولا يجوز حجز نفس الفرع لنفس الشركة مرتين في نفس الشهر.
                           </p>
                         </div>
                       </div>
@@ -2390,7 +2582,10 @@ export const ExternalEventBookingView: React.FC<ExternalEventBookingViewProps> =
                             bSchedule.endDate,
                             busyList
                           ).length > 0;
-                          const isAtLimit = !isSelected && indoorBranchIds.length >= MAX_INDOOR_BRANCHES;
+                          const isAtLimit =
+                            !isSelected &&
+                            isAlexandriaBranch(b) &&
+                            selectedAlexandriaCount >= MAX_ALEXANDRIA_INDOOR_BRANCHES;
                           return (
                             <button
                               key={b.id}
@@ -2477,20 +2672,30 @@ export const ExternalEventBookingView: React.FC<ExternalEventBookingViewProps> =
                                 onChange={e => {
                                   const val = e.target.value;
                                   setStartDate(val);
-                                  if (endDate < val) setEndDate(val);
+                                  setEndDate(prevEnd => clampEndDateForIndoor(val, prevEnd));
                                 }}
                                 className="border border-emerald-300 rounded-lg px-2 py-1 bg-white font-mono text-[11px]"
                               />
                             </div>
                             <div>
                               <label className="block text-[10px] font-bold text-emerald-900 mb-0.5">
-                                نهاية افتراضية:
+                                نهاية افتراضية (بحد أقصى 5 أيام):
                               </label>
                               <input
                                 type="date"
-                                value={endDate}
+                                value={clampEndDateForIndoor(startDate, endDate)}
                                 min={startDate}
-                                onChange={e => setEndDate(e.target.value)}
+                                max={addDaysToIsoDate(startDate, MAX_INDOOR_DAYS_PER_BRANCH - 1)}
+                                onChange={e => {
+                                  const raw = e.target.value;
+                                  const clamped = clampEndDateForIndoor(startDate, raw);
+                                  if (clamped !== raw) {
+                                    setBranchLimitNotice(
+                                      `أقصى مدة حجز مسموحة للفرع الواحد هي ${MAX_INDOOR_DAYS_PER_BRANCH} أيام فقط.`
+                                    );
+                                  }
+                                  setEndDate(clamped);
+                                }}
                                 className="border border-emerald-300 rounded-lg px-2 py-1 bg-white font-mono text-[11px]"
                               />
                             </div>
@@ -2514,6 +2719,7 @@ export const ExternalEventBookingView: React.FC<ExternalEventBookingViewProps> =
                               const rule = evaluateDay22Rule(row.startDate, bookingDate);
                               const busyRanges = branchBusyRangesMap.get(row.branch.id) || [];
                               const overlaps = getOverlappingBusyRanges(row.startDate, row.endDate, busyRanges);
+                              const duplicateMonth = duplicateCompanyBranchMonthMap.get(row.branch.id);
                               const selectedYearPrefix = (row.startDate || String(bookingYear)).slice(0, 4);
                               const relevantBusy = busyRanges.filter(r => r.startDate.startsWith(selectedYearPrefix));
                               const displayBusy = (relevantBusy.length > 0 ? relevantBusy : busyRanges).slice(0, 5);
@@ -2521,7 +2727,9 @@ export const ExternalEventBookingView: React.FC<ExternalEventBookingViewProps> =
                                 <div
                                   key={row.branch.id}
                                   className={`p-3 rounded-xl border transition-colors space-y-2 ${
-                                    overlaps.length > 0
+                                    duplicateMonth
+                                      ? 'bg-rose-50/70 border-rose-400'
+                                      : overlaps.length > 0
                                       ? 'bg-amber-50/70 border-amber-400'
                                       : 'bg-slate-50/80 border-slate-200 hover:border-emerald-300'
                                   }`}
@@ -2539,6 +2747,9 @@ export const ExternalEventBookingView: React.FC<ExternalEventBookingViewProps> =
                                         <div className="text-[10px] text-slate-500 flex items-center gap-1.5 flex-wrap">
                                           <span>{row.branch.governorate} · {row.branch.classTier}</span>
                                           <span className="text-emerald-700 font-bold">· {rule.text}</span>
+                                          <span className="font-mono font-extrabold text-orange-800 bg-orange-50 border border-orange-200 px-1.5 py-0.2 rounded">
+                                            المدة: {row.durationDays} / {MAX_INDOOR_DAYS_PER_BRANCH} أيام
+                                          </span>
                                         </div>
                                       </div>
                                     </div>
@@ -2562,12 +2773,13 @@ export const ExternalEventBookingView: React.FC<ExternalEventBookingViewProps> =
 
                                     <div className="md:col-span-3">
                                       <label className="block text-[10px] font-bold text-slate-600 mb-0.5">
-                                        تاريخ نهاية هذا الفرع *
+                                        تاريخ نهاية هذا الفرع (بحد أقصى 5 أيام) *
                                       </label>
                                       <input
                                         type="date"
                                         value={row.endDate}
                                         min={row.startDate}
+                                        max={addDaysToIsoDate(row.startDate, MAX_INDOOR_DAYS_PER_BRANCH - 1)}
                                         onChange={e =>
                                           updateSingleBranchSchedule(row.branch.id, 'endDate', e.target.value)
                                         }
@@ -2589,6 +2801,15 @@ export const ExternalEventBookingView: React.FC<ExternalEventBookingViewProps> =
                                       </button>
                                     </div>
                                   </div>
+
+                                  {duplicateMonth && (
+                                    <div className="flex items-start gap-1.5 p-2 rounded-lg bg-rose-100 border border-rose-300 text-[11px] text-rose-950 font-extrabold">
+                                      <AlertCircle className="w-4 h-4 text-rose-700 shrink-0 mt-0.5" />
+                                      <span>
+                                        غير مسموح: هذه الشركة لديها حجز مسجل بالفعل في فرع {row.branch.name} خلال شهر {duplicateMonth}، ولا يجوز حجز نفس الفرع لنفس الشركة مرتين في الشهر.
+                                      </span>
+                                    </div>
+                                  )}
 
                                   {overlaps.length > 0 && (
                                     <div className="flex items-start gap-1.5 p-2 rounded-lg bg-rose-50 border border-rose-200 text-[11px] text-rose-900 font-bold">
@@ -3024,7 +3245,13 @@ export const ExternalEventBookingView: React.FC<ExternalEventBookingViewProps> =
                   onChange={e => {
                     const v = e.target.value;
                     setRebookStartDate(v);
-                    if (rebookEndDate < v) setRebookEndDate(v);
+                    setRebookEndDate(prevEnd =>
+                      rebookTargetEvent.scope === 'internal_branch'
+                        ? clampEndDateForIndoor(v, prevEnd)
+                        : prevEnd < v
+                        ? v
+                        : prevEnd
+                    );
                     setRebookError(null);
                   }}
                   className="w-full min-h-[42px] border border-slate-300 focus:border-orange-600 rounded-xl px-3 py-2 bg-white font-mono font-bold text-slate-900"
@@ -3033,14 +3260,24 @@ export const ExternalEventBookingView: React.FC<ExternalEventBookingViewProps> =
               </div>
               <div>
                 <label className="block font-extrabold text-slate-700 mb-1">
-                  تاريخ نهاية الفعالية *
+                  تاريخ نهاية الفعالية {rebookTargetEvent.scope === 'internal_branch' ? '(بحد أقصى 5 أيام)' : ''} *
                 </label>
                 <input
                   type="date"
                   value={rebookEndDate}
                   min={rebookStartDate}
+                  max={
+                    rebookTargetEvent.scope === 'internal_branch'
+                      ? addDaysToIsoDate(rebookStartDate, MAX_INDOOR_DAYS_PER_BRANCH - 1)
+                      : undefined
+                  }
                   onChange={e => {
-                    setRebookEndDate(e.target.value);
+                    const v = e.target.value;
+                    setRebookEndDate(
+                      rebookTargetEvent.scope === 'internal_branch'
+                        ? clampEndDateForIndoor(rebookStartDate, v)
+                        : v
+                    );
                     setRebookError(null);
                   }}
                   className="w-full min-h-[42px] border border-slate-300 focus:border-orange-600 rounded-xl px-3 py-2 bg-white font-mono font-bold text-slate-900"

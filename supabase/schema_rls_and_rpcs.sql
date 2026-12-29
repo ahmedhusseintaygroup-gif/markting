@@ -329,16 +329,26 @@ BEGIN
       AND p.proname = ANY (ARRAY[
         'safe_parse_jsonb',
         'build_internal_auth_email',
+        'perm_on',
         'is_active_staff',
         'my_branch_id',
         'my_app_user_id',
         'my_app_role',
+        'is_promoter',
+        'my_company_ids',
+        'my_phone_digits',
+        'has_full_read',
+        'can_edit_app_settings',
         'can_manage_users',
         'is_hq_staff',
         'can_manage_branches',
         'can_write_bookings',
         'can_write_events',
         'can_write_inspections',
+        'can_see_event_row',
+        'can_see_event_by_id',
+        'can_see_company',
+        'can_see_inspection',
         'next_sequence_code',
         'check_initial_admin_exists',
         'bootstrap_first_admin',
@@ -352,7 +362,10 @@ BEGIN
         'track_event_request_by_number',
         'submit_external_event_booking',
         'submit_external_portal_booking',
-        'resubmit_rejected_external_event'
+        'resubmit_rejected_external_event',
+        'guard_promoter_event_write',
+        'guard_promoter_row_write',
+        'guard_attendance_write'
       ])
   LOOP
     EXECUTE format('DROP FUNCTION IF EXISTS %s CASCADE;', v_fn.fn_sig);
@@ -566,6 +579,91 @@ AS $$
   );
 $$;
 
+CREATE OR REPLACE FUNCTION public.perm_on(p_perms JSONB, p_key TEXT)
+RETURNS BOOLEAN
+LANGUAGE sql
+IMMUTABLE
+AS $$
+  SELECT lower(COALESCE(p_perms->>p_key, 'false')) = 'true';
+$$;
+
+CREATE OR REPLACE FUNCTION public.is_promoter()
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT COALESCE(public.my_app_role() = 'company_promoter', FALSE);
+$$;
+
+CREATE OR REPLACE FUNCTION public.my_company_ids()
+RETURNS SETOF UUID
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT c.id
+  FROM public.partner_companies c
+  JOIN public.app_users u
+    ON u.auth_user_id = auth.uid() AND u.is_active = TRUE
+  WHERE c.id = u.company_id
+     OR (
+       NULLIF(btrim(COALESCE(u.company_name, '')), '') IS NOT NULL
+       AND lower(btrim(c.name)) = lower(btrim(u.company_name))
+     );
+$$;
+
+CREATE OR REPLACE FUNCTION public.my_phone_digits()
+RETURNS TEXT
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT NULLIF(regexp_replace(COALESCE(phone, ''), '[^0-9]', '', 'g'), '')
+  FROM public.app_users
+  WHERE auth_user_id = auth.uid() AND is_active = TRUE
+  LIMIT 1;
+$$;
+
+CREATE OR REPLACE FUNCTION public.has_full_read()
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT EXISTS (
+    SELECT 1
+    FROM public.app_users
+    WHERE auth_user_id = auth.uid()
+      AND is_active = TRUE
+      AND (
+        role IN ('system_admin', 'senior_management', 'marketing_manager', 'admin_staff')
+        OR public.perm_on(permissions, 'canViewAllBranches')
+        OR public.perm_on(permissions, 'canManageBranches')
+        OR public.perm_on(permissions, 'canCreateEditBookings')
+        OR public.perm_on(permissions, 'canManageEvents')
+        OR public.perm_on(permissions, 'canManageInspections')
+        OR public.perm_on(permissions, 'canPreliminaryApprove')
+        OR public.perm_on(permissions, 'canFinalApprove')
+      )
+  );
+$$;
+
+CREATE OR REPLACE FUNCTION public.can_edit_app_settings()
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT public.is_hq_staff() OR public.can_manage_branches();
+$$;
+
+-- R2: canCheckInPromoter grants attendance check-in only, NOT general event writes
 CREATE OR REPLACE FUNCTION public.can_write_events()
 RETURNS BOOLEAN
 LANGUAGE sql
@@ -580,10 +678,9 @@ AS $$
       AND is_active = TRUE
       AND (
         role IN ('system_admin', 'senior_management', 'marketing_manager', 'admin_staff')
-        OR COALESCE((permissions->>'canManageEvents')::boolean, FALSE)
-        OR COALESCE((permissions->>'canPreliminaryApprove')::boolean, FALSE)
-        OR COALESCE((permissions->>'canFinalApprove')::boolean, FALSE)
-        OR COALESCE((permissions->>'canCheckInPromoter')::boolean, FALSE)
+        OR public.perm_on(permissions, 'canManageEvents')
+        OR public.perm_on(permissions, 'canPreliminaryApprove')
+        OR public.perm_on(permissions, 'canFinalApprove')
       )
   );
 $$;
@@ -602,9 +699,124 @@ AS $$
       AND is_active = TRUE
       AND (
         role IN ('system_admin', 'senior_management', 'marketing_manager', 'admin_staff')
-        OR COALESCE((permissions->>'canManageInspections')::boolean, FALSE)
+        OR public.perm_on(permissions, 'canManageInspections')
       )
   );
+$$;
+
+-- Scoped visibility helpers for RLS (R1)
+CREATE OR REPLACE FUNCTION public.can_see_event_row(
+  p_event_id UUID,
+  p_branch_id UUID,
+  p_company_id UUID,
+  p_notes TEXT
+)
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_role TEXT := public.my_app_role();
+  v_branch UUID;
+  v_notes JSONB;
+  v_phone TEXT;
+BEGIN
+  IF v_role IS NULL THEN
+    RETURN FALSE;
+  END IF;
+  IF public.has_full_read() THEN
+    RETURN TRUE;
+  END IF;
+
+  IF v_role = 'company_promoter' THEN
+    IF p_company_id IN (SELECT public.my_company_ids()) THEN
+      RETURN TRUE;
+    END IF;
+    v_phone := public.my_phone_digits();
+    IF v_phone IS NOT NULL AND length(v_phone) >= 8 AND EXISTS (
+      SELECT 1 FROM public.event_promoters ep
+      WHERE ep.event_id = p_event_id
+        AND regexp_replace(COALESCE(ep.phone, ''), '[^0-9]', '', 'g') = v_phone
+    ) THEN
+      RETURN TRUE;
+    END IF;
+    RETURN FALSE;
+  END IF;
+
+  v_branch := public.my_branch_id();
+  IF v_branch IS NULL THEN
+    RETURN FALSE;
+  END IF;
+  IF p_branch_id = v_branch THEN
+    RETURN TRUE;
+  END IF;
+  v_notes := public.safe_parse_jsonb(p_notes);
+  IF v_notes->>'sellingBranchId' = v_branch::text THEN
+    RETURN TRUE;
+  END IF;
+  IF jsonb_typeof(v_notes->'branchIds') = 'array' AND (v_notes->'branchIds') ? v_branch::text THEN
+    RETURN TRUE;
+  END IF;
+  RETURN FALSE;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.can_see_event_by_id(p_event_id UUID)
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT COALESCE((
+    SELECT public.can_see_event_row(e.id, e.branch_id, e.company_id, e.notes)
+    FROM public.marketing_events e
+    WHERE e.id = p_event_id
+  ), FALSE);
+$$;
+
+CREATE OR REPLACE FUNCTION public.can_see_company(p_company_id UUID)
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT
+    public.has_full_read()
+    OR p_company_id IN (SELECT public.my_company_ids())
+    OR (
+      NOT public.is_promoter()
+      AND public.my_branch_id() IS NOT NULL
+      AND (
+        EXISTS (
+          SELECT 1 FROM public.space_bookings s
+          WHERE s.company_id = p_company_id AND s.branch_id = public.my_branch_id()
+        )
+        OR EXISTS (
+          SELECT 1 FROM public.marketing_events e
+          WHERE e.company_id = p_company_id
+            AND public.can_see_event_row(e.id, e.branch_id, e.company_id, e.notes)
+        )
+      )
+    );
+$$;
+
+CREATE OR REPLACE FUNCTION public.can_see_inspection(p_inspection_id UUID)
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT COALESCE((
+    SELECT public.has_full_read()
+           OR (NOT public.is_promoter() AND i.branch_id = public.my_branch_id())
+    FROM public.pharmacy_inspections i
+    WHERE i.id = p_inspection_id
+  ), FALSE);
 $$;
 
 -- ============================================================================
@@ -1058,9 +1270,10 @@ CREATE POLICY branches_staff_update ON public.branches
 CREATE POLICY branches_staff_delete ON public.branches
   FOR DELETE TO authenticated USING (public.can_manage_branches());
 
--- 4.2 partner_companies
+-- 4.2 partner_companies (R1: scoped by branch / promoter company)
 CREATE POLICY companies_staff_read ON public.partner_companies
-  FOR SELECT TO authenticated USING (public.is_active_staff());
+  FOR SELECT TO authenticated
+  USING (public.is_active_staff() AND public.can_see_company(id));
 CREATE POLICY companies_staff_write ON public.partner_companies
   FOR INSERT TO authenticated WITH CHECK (public.is_hq_staff() OR public.can_write_bookings() OR public.can_write_events());
 CREATE POLICY companies_staff_update ON public.partner_companies
@@ -1069,10 +1282,10 @@ CREATE POLICY companies_staff_update ON public.partner_companies
 CREATE POLICY companies_staff_delete ON public.partner_companies
   FOR DELETE TO authenticated USING (public.is_hq_staff());
 
--- 4.3 ad_spaces_inventory (role-scoped for branch_user)
+-- 4.3 ad_spaces_inventory (R1: scoped for branch_user; blocked for promoter)
 CREATE POLICY slots_staff_read ON public.ad_spaces_inventory
   FOR SELECT TO authenticated
-  USING (public.is_hq_staff() OR (public.my_app_role() = 'branch_user' AND branch_id = public.my_branch_id()));
+  USING (public.has_full_read() OR (NOT public.is_promoter() AND branch_id = public.my_branch_id()));
 CREATE POLICY slots_staff_write ON public.ad_spaces_inventory
   FOR INSERT TO authenticated WITH CHECK (public.can_write_bookings() OR public.can_manage_branches());
 CREATE POLICY slots_staff_update ON public.ad_spaces_inventory
@@ -1081,10 +1294,14 @@ CREATE POLICY slots_staff_update ON public.ad_spaces_inventory
 CREATE POLICY slots_staff_delete ON public.ad_spaces_inventory
   FOR DELETE TO authenticated USING (public.is_hq_staff());
 
--- 4.4 space_bookings (role-scoped for branch_user)
+-- 4.4 space_bookings (R1: scoped by branch_user / promoter company)
 CREATE POLICY bookings_staff_read ON public.space_bookings
   FOR SELECT TO authenticated
-  USING (public.is_hq_staff() OR (public.my_app_role() = 'branch_user' AND branch_id = public.my_branch_id()));
+  USING (
+    public.has_full_read()
+    OR (NOT public.is_promoter() AND branch_id = public.my_branch_id())
+    OR (public.is_promoter() AND company_id IN (SELECT public.my_company_ids()))
+  );
 CREATE POLICY bookings_staff_write ON public.space_bookings
   FOR INSERT TO authenticated WITH CHECK (public.can_write_bookings());
 CREATE POLICY bookings_staff_update ON public.space_bookings
@@ -1093,40 +1310,57 @@ CREATE POLICY bookings_staff_update ON public.space_bookings
 CREATE POLICY bookings_staff_delete ON public.space_bookings
   FOR DELETE TO authenticated USING (public.is_hq_staff());
 
--- 4.5 marketing_events (role-scoped for branch_user; hidden from company_promoter)
+-- 4.5 marketing_events (R1: scoped by branch, multi-branch notes, promoter company/phone; R2: promoters can only update sales/extras on visible events via trigger guard)
 CREATE POLICY events_staff_read ON public.marketing_events
   FOR SELECT TO authenticated
-  USING (public.is_hq_staff() OR (public.my_app_role() = 'branch_user' AND branch_id = public.my_branch_id()));
+  USING (public.can_see_event_row(id, branch_id, company_id, notes));
 CREATE POLICY events_staff_insert ON public.marketing_events
-  FOR INSERT TO authenticated WITH CHECK (public.is_hq_staff() OR public.can_write_events());
+  FOR INSERT TO authenticated
+  WITH CHECK (
+    public.is_hq_staff()
+    OR public.can_write_events()
+    OR (public.is_promoter() AND public.can_see_event_row(id, branch_id, company_id, notes))
+  );
 CREATE POLICY events_staff_update ON public.marketing_events
-  FOR UPDATE TO authenticated USING (public.can_write_events())
-  WITH CHECK (public.can_write_events());
+  FOR UPDATE TO authenticated
+  USING (
+    public.can_write_events()
+    OR (public.is_promoter() AND public.can_see_event_row(id, branch_id, company_id, notes))
+  )
+  WITH CHECK (
+    public.can_write_events()
+    OR (public.is_promoter() AND public.can_see_event_row(id, branch_id, company_id, notes))
+  );
 CREATE POLICY events_staff_delete ON public.marketing_events
   FOR DELETE TO authenticated USING (public.is_hq_staff());
 
--- 4.6 event_promoters
+-- 4.6 event_promoters (R1: scoped via parent event visibility; R2: promoters can only write their own promoter row via trigger guard)
 CREATE POLICY promoters_staff_read ON public.event_promoters
   FOR SELECT TO authenticated
-  USING (
-    public.is_hq_staff()
-    OR (
-      public.my_app_role() = 'branch_user'
-      AND EXISTS (SELECT 1 FROM public.marketing_events e WHERE e.id = event_id AND e.branch_id = public.my_branch_id())
-    )
-  );
+  USING (public.can_see_event_by_id(event_id));
 CREATE POLICY promoters_staff_insert ON public.event_promoters
-  FOR INSERT TO authenticated WITH CHECK (public.can_write_events());
+  FOR INSERT TO authenticated
+  WITH CHECK (
+    public.can_write_events()
+    OR (public.is_promoter() AND public.can_see_event_by_id(event_id))
+  );
 CREATE POLICY promoters_staff_update ON public.event_promoters
-  FOR UPDATE TO authenticated USING (public.can_write_events())
-  WITH CHECK (public.can_write_events());
+  FOR UPDATE TO authenticated
+  USING (
+    public.can_write_events()
+    OR (public.is_promoter() AND public.can_see_event_by_id(event_id))
+  )
+  WITH CHECK (
+    public.can_write_events()
+    OR (public.is_promoter() AND public.can_see_event_by_id(event_id))
+  );
 CREATE POLICY promoters_staff_delete ON public.event_promoters
   FOR DELETE TO authenticated USING (public.is_hq_staff());
 
--- 4.7 pharmacy_inspections (role-scoped for branch_user)
+-- 4.7 pharmacy_inspections (R1: scoped for branch_user; blocked for promoter)
 CREATE POLICY inspections_staff_read ON public.pharmacy_inspections
   FOR SELECT TO authenticated
-  USING (public.is_hq_staff() OR (public.my_app_role() = 'branch_user' AND branch_id = public.my_branch_id()));
+  USING (public.has_full_read() OR (NOT public.is_promoter() AND branch_id = public.my_branch_id()));
 CREATE POLICY inspections_staff_insert ON public.pharmacy_inspections
   FOR INSERT TO authenticated WITH CHECK (public.can_write_inspections());
 CREATE POLICY inspections_staff_update ON public.pharmacy_inspections
@@ -1135,16 +1369,10 @@ CREATE POLICY inspections_staff_update ON public.pharmacy_inspections
 CREATE POLICY inspections_staff_delete ON public.pharmacy_inspections
   FOR DELETE TO authenticated USING (public.is_hq_staff());
 
--- 4.8 inspection_checklists
+-- 4.8 inspection_checklists (R1: scoped via parent inspection visibility)
 CREATE POLICY checklists_staff_read ON public.inspection_checklists
   FOR SELECT TO authenticated
-  USING (
-    public.is_hq_staff()
-    OR (
-      public.my_app_role() = 'branch_user'
-      AND EXISTS (SELECT 1 FROM public.pharmacy_inspections i WHERE i.id = inspection_id AND i.branch_id = public.my_branch_id())
-    )
-  );
+  USING (public.can_see_inspection(inspection_id));
 CREATE POLICY checklists_staff_insert ON public.inspection_checklists
   FOR INSERT TO authenticated WITH CHECK (public.can_write_inspections());
 CREATE POLICY checklists_staff_update ON public.inspection_checklists
@@ -1153,12 +1381,29 @@ CREATE POLICY checklists_staff_update ON public.inspection_checklists
 CREATE POLICY checklists_staff_delete ON public.inspection_checklists
   FOR DELETE TO authenticated USING (public.is_hq_staff() OR public.can_write_inspections());
 
--- 4.9 field_tasks_reports
+-- 4.9 field_tasks_reports (R1: scoped read & branch-scoped insert; HQ-only update/delete)
 CREATE POLICY reports_staff_read ON public.field_tasks_reports
   FOR SELECT TO authenticated
-  USING (public.is_hq_staff() OR (public.my_app_role() = 'branch_user' AND branch_id = public.my_branch_id()));
+  USING (
+    public.is_active_staff()
+    AND (
+      public.has_full_read()
+      OR (NOT public.is_promoter() AND branch_id = public.my_branch_id())
+      OR (
+        public.is_promoter()
+        AND lower(btrim(COALESCE(company_name, ''))) IN (
+          SELECT lower(btrim(c.name)) FROM public.partner_companies c
+          WHERE c.id IN (SELECT public.my_company_ids())
+        )
+      )
+    )
+  );
 CREATE POLICY reports_staff_insert ON public.field_tasks_reports
-  FOR INSERT TO authenticated WITH CHECK (public.is_active_staff());
+  FOR INSERT TO authenticated
+  WITH CHECK (
+    public.has_full_read()
+    OR (NOT public.is_promoter() AND branch_id = public.my_branch_id())
+  );
 CREATE POLICY reports_staff_update ON public.field_tasks_reports
   FOR UPDATE TO authenticated USING (public.is_hq_staff())
   WITH CHECK (public.is_hq_staff());
@@ -1176,18 +1421,18 @@ CREATE POLICY app_users_block_direct_update ON public.app_users
 CREATE POLICY app_users_block_direct_delete ON public.app_users
   FOR DELETE TO authenticated USING (FALSE);
 
--- 4.11 space_categories
+-- 4.11 space_categories (readable by active staff; editable by HQ/branch/booking managers only)
 CREATE POLICY space_categories_staff_read ON public.space_categories
   FOR SELECT TO authenticated USING (public.is_active_staff());
 CREATE POLICY space_categories_staff_write ON public.space_categories
-  FOR INSERT TO authenticated WITH CHECK (public.can_write_bookings() OR public.can_manage_branches());
+  FOR INSERT TO authenticated WITH CHECK (public.can_edit_app_settings() OR public.can_write_bookings());
 CREATE POLICY space_categories_staff_update ON public.space_categories
-  FOR UPDATE TO authenticated USING (public.can_write_bookings() OR public.can_manage_branches())
-  WITH CHECK (public.can_write_bookings() OR public.can_manage_branches());
+  FOR UPDATE TO authenticated USING (public.can_edit_app_settings() OR public.can_write_bookings())
+  WITH CHECK (public.can_edit_app_settings() OR public.can_write_bookings());
 CREATE POLICY space_categories_staff_delete ON public.space_categories
   FOR DELETE TO authenticated USING (public.is_hq_staff());
 
--- 4.12 inspection_templates
+-- 4.12 inspection_templates (readable by active staff; editable by inspection managers only)
 CREATE POLICY inspection_templates_staff_read ON public.inspection_templates
   FOR SELECT TO authenticated USING (public.is_active_staff());
 CREATE POLICY inspection_templates_staff_write ON public.inspection_templates
@@ -1198,25 +1443,37 @@ CREATE POLICY inspection_templates_staff_update ON public.inspection_templates
 CREATE POLICY inspection_templates_staff_delete ON public.inspection_templates
   FOR DELETE TO authenticated USING (public.can_write_inspections());
 
--- 4.13 app_settings
+-- 4.13 app_settings (R3: readable by active staff; editable only by HQ or branch managers)
 CREATE POLICY app_settings_staff_read ON public.app_settings
   FOR SELECT TO authenticated USING (public.is_active_staff());
 CREATE POLICY app_settings_staff_write ON public.app_settings
-  FOR INSERT TO authenticated WITH CHECK (public.is_hq_staff() OR public.can_manage_branches() OR public.can_write_bookings());
+  FOR INSERT TO authenticated WITH CHECK (public.can_edit_app_settings());
 CREATE POLICY app_settings_staff_update ON public.app_settings
-  FOR UPDATE TO authenticated USING (public.is_hq_staff() OR public.can_manage_branches() OR public.can_write_bookings())
-  WITH CHECK (public.is_hq_staff() OR public.can_manage_branches() OR public.can_write_bookings());
+  FOR UPDATE TO authenticated USING (public.can_edit_app_settings())
+  WITH CHECK (public.can_edit_app_settings());
 CREATE POLICY app_settings_staff_delete ON public.app_settings
   FOR DELETE TO authenticated USING (public.is_hq_staff());
 
--- 4.14 permanent_promoters
+-- 4.14 permanent_promoters (R1: scoped by branch / promoter company or listed phone)
 CREATE POLICY perm_promoters_staff_read ON public.permanent_promoters
   FOR SELECT TO authenticated
   USING (
-    public.is_hq_staff()
-    OR (public.my_app_role() = 'branch_user' AND branch_id = public.my_branch_id())
+    public.has_full_read()
+    OR (NOT public.is_promoter() AND branch_id = public.my_branch_id())
     OR (
-      public.my_app_role() = 'company_promoter'
+      public.is_promoter()
+      AND (
+        company_id IN (SELECT public.my_company_ids())
+        OR lower(btrim(COALESCE(company_name, ''))) IN (
+          SELECT lower(btrim(c.name)) FROM public.partner_companies c
+          WHERE c.id IN (SELECT public.my_company_ids())
+        )
+        OR (
+          public.my_phone_digits() IS NOT NULL
+          AND length(public.my_phone_digits()) >= 8
+          AND regexp_replace(COALESCE(promoter_phone, ''), '[^0-9]', '', 'g') = public.my_phone_digits()
+        )
+      )
       AND (public.my_branch_id() IS NULL OR branch_id = public.my_branch_id())
     )
   );
@@ -1228,12 +1485,12 @@ CREATE POLICY perm_promoters_staff_update ON public.permanent_promoters
 CREATE POLICY perm_promoters_staff_delete ON public.permanent_promoters
   FOR DELETE TO authenticated USING (public.is_hq_staff());
 
--- 4.15 promoter_attendance
+-- 4.15 promoter_attendance (R1+R2: promoters write only their own attendance rows stamped by trigger; HQ/event managers manage all)
 CREATE POLICY attendance_staff_read ON public.promoter_attendance
   FOR SELECT TO authenticated
   USING (
-    public.is_hq_staff()
-    OR (public.my_app_role() = 'branch_user' AND branch_id = public.my_branch_id())
+    public.has_full_read()
+    OR (NOT public.is_promoter() AND branch_id = public.my_branch_id())
     OR auth_user_id = auth.uid()
     OR user_id = public.my_app_user_id()
   );
@@ -1242,25 +1499,207 @@ CREATE POLICY attendance_staff_insert ON public.promoter_attendance
   WITH CHECK (
     public.is_hq_staff()
     OR public.can_write_events()
-    OR auth_user_id = auth.uid()
-    OR user_id = public.my_app_user_id()
+    OR (
+      public.is_active_staff()
+      AND (auth_user_id = auth.uid() OR user_id = public.my_app_user_id())
+      AND (auth_user_id IS NULL OR auth_user_id = auth.uid())
+      AND (user_id IS NULL OR user_id = public.my_app_user_id())
+    )
   );
 CREATE POLICY attendance_staff_update ON public.promoter_attendance
   FOR UPDATE TO authenticated
   USING (
     public.is_hq_staff()
     OR public.can_write_events()
-    OR auth_user_id = auth.uid()
-    OR user_id = public.my_app_user_id()
+    OR (
+      public.is_active_staff()
+      AND (auth_user_id = auth.uid() OR user_id = public.my_app_user_id())
+    )
   )
   WITH CHECK (
     public.is_hq_staff()
     OR public.can_write_events()
-    OR auth_user_id = auth.uid()
-    OR user_id = public.my_app_user_id()
+    OR (
+      public.is_active_staff()
+      AND (auth_user_id = auth.uid() OR user_id = public.my_app_user_id())
+      AND (auth_user_id IS NULL OR auth_user_id = auth.uid())
+      AND (user_id IS NULL OR user_id = public.my_app_user_id())
+    )
   );
 CREATE POLICY attendance_staff_delete ON public.promoter_attendance
   FOR DELETE TO authenticated USING (public.is_hq_staff());
+
+-- 4.16 Write-guard triggers (SECURITY INVOKER: enforce column-level / identity stamping on direct browser writes)
+CREATE OR REPLACE FUNCTION public.guard_promoter_event_write()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = public
+AS $$
+DECLARE
+  v_old JSONB;
+  v_new JSONB;
+BEGIN
+  IF current_user <> 'authenticated' OR NOT public.is_promoter() OR public.can_write_events() THEN
+    RETURN NEW;
+  END IF;
+
+  IF TG_OP = 'INSERT' THEN
+    IF NOT EXISTS (SELECT 1 FROM public.marketing_events WHERE id = NEW.id) THEN
+      RAISE EXCEPTION 'PROMOTER_CANNOT_CREATE_EVENTS' USING ERRCODE = '42501';
+    END IF;
+    RETURN NEW;
+  END IF;
+
+  -- UPDATE: everything stays as it was, except actual_sales_revenue and promotersExtra in notes
+  v_old := public.safe_parse_jsonb(OLD.notes);
+  v_new := public.safe_parse_jsonb(NEW.notes);
+
+  NEW.actual_sales_revenue := GREATEST(0, COALESCE(NEW.actual_sales_revenue, OLD.actual_sales_revenue));
+
+  IF v_new ? 'promotersExtra' THEN
+    IF OLD.notes IS NULL OR btrim(OLD.notes) = '' OR btrim(OLD.notes) LIKE '{%' THEN
+      NEW.notes := (v_old || jsonb_build_object('promotersExtra', v_new->'promotersExtra'))::text;
+    ELSE
+      NEW.notes := OLD.notes;
+    END IF;
+  ELSE
+    NEW.notes := OLD.notes;
+  END IF;
+
+  NEW := jsonb_populate_record(
+    NEW,
+    (to_jsonb(OLD) - ARRAY['actual_sales_revenue', 'notes'])
+      || jsonb_build_object('actual_sales_revenue', NEW.actual_sales_revenue, 'notes', NEW.notes)
+  );
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_guard_promoter_event_write ON public.marketing_events;
+CREATE TRIGGER trg_guard_promoter_event_write
+  BEFORE INSERT OR UPDATE ON public.marketing_events
+  FOR EACH ROW EXECUTE FUNCTION public.guard_promoter_event_write();
+
+CREATE OR REPLACE FUNCTION public.guard_promoter_row_write()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = public
+AS $$
+DECLARE
+  v_phone TEXT;
+  v_names TEXT[];
+  v_target_phone TEXT;
+  v_target_name TEXT;
+  v_is_mine BOOLEAN;
+BEGIN
+  IF current_user <> 'authenticated' OR NOT public.is_promoter() OR public.can_write_events() THEN
+    RETURN NEW;
+  END IF;
+
+  v_phone := public.my_phone_digits();
+  SELECT ARRAY[lower(btrim(COALESCE(promoter_name, ''))), lower(btrim(COALESCE(name, '')))]
+  INTO v_names
+  FROM public.app_users
+  WHERE auth_user_id = auth.uid() AND is_active = TRUE
+  LIMIT 1;
+
+  IF TG_OP = 'INSERT' THEN
+    v_target_phone := COALESCE(NEW.phone, '');
+    v_target_name := COALESCE(NEW.name, '');
+  ELSE
+    v_target_phone := COALESCE(OLD.phone, '');
+    v_target_name := COALESCE(OLD.name, '');
+  END IF;
+
+  v_is_mine :=
+    (v_phone IS NOT NULL AND length(v_phone) >= 8
+       AND regexp_replace(v_target_phone, '[^0-9]', '', 'g') = v_phone)
+    OR (btrim(v_target_name) <> '' AND lower(btrim(v_target_name)) = ANY (v_names));
+
+  IF TG_OP = 'INSERT' THEN
+    -- App upsert re-sends the whole promoter list: skip other promoters' rows quietly
+    IF NOT v_is_mine THEN
+      RETURN NULL;
+    END IF;
+    RETURN NEW;
+  END IF;
+
+  -- Direct UPDATE on another promoter's row must also be rejected
+  IF NOT v_is_mine THEN
+    RAISE EXCEPTION 'PROMOTER_CAN_ONLY_EDIT_OWN_ROW' USING ERRCODE = '42501';
+  END IF;
+
+  NEW.event_id := OLD.event_id;
+  NEW.name := OLD.name;
+  NEW.phone := OLD.phone;
+  NEW.sales_achieved := GREATEST(0, COALESCE(NEW.sales_achieved, OLD.sales_achieved));
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_guard_promoter_row_write ON public.event_promoters;
+CREATE TRIGGER trg_guard_promoter_row_write
+  BEFORE INSERT OR UPDATE ON public.event_promoters
+  FOR EACH ROW EXECUTE FUNCTION public.guard_promoter_row_write();
+
+CREATE OR REPLACE FUNCTION public.guard_attendance_write()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = public
+AS $$
+DECLARE
+  v_me public.app_users%ROWTYPE;
+  v_company TEXT;
+BEGIN
+  IF current_user <> 'authenticated' OR public.is_hq_staff() OR public.can_write_events() THEN
+    RETURN NEW;
+  END IF;
+
+  SELECT * INTO v_me
+  FROM public.app_users
+  WHERE auth_user_id = auth.uid() AND is_active = TRUE
+  LIMIT 1;
+
+  IF v_me.id IS NULL THEN
+    RAISE EXCEPTION 'NOT_ACTIVE_STAFF' USING ERRCODE = '42501';
+  END IF;
+
+  IF TG_OP = 'UPDATE' AND OLD.user_id IS DISTINCT FROM v_me.id AND OLD.auth_user_id IS DISTINCT FROM auth.uid() THEN
+    RAISE EXCEPTION 'NOT_YOUR_ATTENDANCE' USING ERRCODE = '42501';
+  END IF;
+
+  -- Stamp caller identity regardless of payload sent from browser
+  NEW.user_id := v_me.id;
+  NEW.auth_user_id := auth.uid();
+  NEW.promoter_name := COALESCE(NULLIF(btrim(COALESCE(v_me.promoter_name, '')), ''), v_me.name);
+  NEW.promoter_phone := COALESCE(v_me.phone, '');
+  v_company := NULLIF(btrim(COALESCE(v_me.company_name, '')), '');
+  IF v_company IS NOT NULL THEN
+    NEW.company_name := v_company;
+  END IF;
+  NEW.sales_achieved := GREATEST(0, COALESCE(NEW.sales_achieved, 0));
+
+  IF NEW.event_id IS NOT NULL AND NOT public.can_see_event_by_id(NEW.event_id) THEN
+    NEW.event_id := NULL;
+    NEW.event_title := NULL;
+  END IF;
+
+  IF TG_OP = 'UPDATE' THEN
+    NEW.id := OLD.id;
+    NEW.created_at := OLD.created_at;
+    NEW.attendance_date := OLD.attendance_date;
+    NEW.check_in_time := OLD.check_in_time;
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_guard_attendance_write ON public.promoter_attendance;
+CREATE TRIGGER trg_guard_attendance_write
+  BEFORE INSERT OR UPDATE ON public.promoter_attendance
+  FOR EACH ROW EXECUTE FUNCTION public.guard_attendance_write();
 
 -- ============================================================================
 -- 4. Storage Bucket Policies (tay-media)
@@ -2050,11 +2489,17 @@ DECLARE
   v_item JSONB;
   v_branch_id UUID;
   v_branch_name TEXT;
+  v_branch_gov TEXT;
   v_raw_branch_id TEXT;
   v_start DATE;
   v_end DATE;
   v_notes JSONB;
   v_created INT := 0;
+  v_alex_count INT := 0;
+  v_duration_days INT := 1;
+  v_gov_norm TEXT;
+  v_start_month TEXT;
+  v_end_month TEXT;
   v_fallback_branch_id UUID;
   v_submitted_date TEXT := COALESCE(NULLIF(p_payload->>'bookingSubmittedDate', ''), to_char(NOW() AT TIME ZONE 'Africa/Cairo', 'YYYY-MM-DD'));
 BEGIN
@@ -2100,6 +2545,7 @@ BEGIN
   LOOP
     v_raw_branch_id := btrim(COALESCE(v_item->>'branchId', ''));
     v_branch_name := COALESCE(NULLIF(btrim(v_item->>'branchName'), ''), 'فرع طاي جروب');
+    v_branch_gov := '';
     v_start := COALESCE(NULLIF(v_item->>'startDate', '')::date, CURRENT_DATE);
     v_end := GREATEST(v_start, COALESCE(NULLIF(v_item->>'endDate', '')::date, v_start));
 
@@ -2107,7 +2553,7 @@ BEGIN
     IF v_raw_branch_id IN ('EVENT', 'MAIN') THEN
       v_branch_id := v_fallback_branch_id;
     ELSE
-      SELECT id, name INTO v_branch_id, v_branch_name
+      SELECT id, name, governorate INTO v_branch_id, v_branch_name, v_branch_gov
       FROM public.branches
       WHERE id::text = v_raw_branch_id OR upper(code) = upper(v_raw_branch_id)
       LIMIT 1;
@@ -2115,6 +2561,44 @@ BEGIN
 
     IF v_branch_id IS NULL THEN
       RAISE EXCEPTION 'INVALID_BRANCH';
+    END IF;
+
+    IF v_scope = 'internal_branch' AND v_raw_branch_id NOT IN ('EVENT', 'MAIN') THEN
+      -- 1. أقصى عدد فروع داخل محافظة الإسكندرية هو 6 فروع، أما باقي المحافظات فالعدد مفتوح
+      v_gov_norm := replace(replace(replace(COALESCE(v_branch_gov, ''), 'أ', 'ا'), 'إ', 'ا'), 'آ', 'ا');
+      IF v_gov_norm ILIKE '%اسكندرية%' THEN
+        v_alex_count := v_alex_count + 1;
+        IF v_alex_count > 6 THEN
+          RAISE EXCEPTION 'ALEXANDRIA_BRANCH_LIMIT_EXCEEDED';
+        END IF;
+      END IF;
+
+      -- 2. أقصى مدة حجز للفرع الواحد هي 5 أيام فقط
+      v_duration_days := (v_end - v_start) + 1;
+      IF v_duration_days > 5 THEN
+        RAISE EXCEPTION 'BRANCH_DURATION_EXCEEDED|%|%', v_branch_name, v_duration_days;
+      END IF;
+
+      -- 3. لا يجوز حجز نفس الفرع لنفس الشركة في الشهر مرتين
+      v_start_month := to_char(v_start, 'YYYY-MM');
+      v_end_month := to_char(v_end, 'YYYY-MM');
+      IF EXISTS (
+        SELECT 1
+        FROM public.marketing_events e
+        WHERE e.scope = 'internal_branch'
+          AND e.branch_id = v_branch_id
+          AND COALESCE(public.safe_parse_jsonb(e.notes)->>'approvalStatus', 'approved') NOT IN ('rejected', 'cancelled')
+          AND (
+            e.company_id = v_company_id
+            OR lower(btrim(COALESCE(public.safe_parse_jsonb(e.notes)->>'companyName', ''))) = lower(v_company_name)
+          )
+          AND (
+            to_char(e.start_date, 'YYYY-MM') IN (v_start_month, v_end_month)
+            OR to_char(COALESCE(e.end_date, e.start_date), 'YYYY-MM') IN (v_start_month, v_end_month)
+          )
+      ) THEN
+        RAISE EXCEPTION 'DUPLICATE_BRANCH_MONTH_BOOKING|%|%', v_branch_name, v_start_month;
+      END IF;
     END IF;
 
     v_notes := jsonb_strip_nulls(jsonb_build_object(
@@ -2382,7 +2866,13 @@ DECLARE
   v_old_notes JSONB;
   v_new_branch_id UUID;
   v_new_branch_name TEXT := btrim(COALESCE(p_branch_name, ''));
+  v_new_branch_gov TEXT := '';
   v_safe_end DATE := GREATEST(p_start_date, COALESCE(p_end_date, p_start_date));
+  v_duration_days INT := (GREATEST(p_start_date, COALESCE(p_end_date, p_start_date)) - p_start_date) + 1;
+  v_start_month TEXT := to_char(p_start_date, 'YYYY-MM');
+  v_end_month TEXT := to_char(GREATEST(p_start_date, COALESCE(p_end_date, p_start_date)), 'YYYY-MM');
+  v_company_name TEXT;
+  v_existing_alex INT := 0;
   v_audit_arr JSONB;
   v_new_notes JSONB;
 BEGIN
@@ -2396,7 +2886,7 @@ BEGIN
     RAISE EXCEPTION 'ONLY_REJECTED_EVENTS_CAN_RESUBMIT';
   END IF;
 
-  SELECT id, name INTO v_new_branch_id, v_new_branch_name
+  SELECT id, name, governorate INTO v_new_branch_id, v_new_branch_name, v_new_branch_gov
   FROM public.branches
   WHERE id::text = btrim(COALESCE(p_branch_id, ''))
      OR upper(code) = upper(btrim(COALESCE(p_branch_id, '')))
@@ -2404,6 +2894,47 @@ BEGIN
 
   IF v_new_branch_id IS NULL THEN
     RAISE EXCEPTION 'INVALID_BRANCH';
+  END IF;
+
+  IF v_event.scope = 'internal_branch' THEN
+    IF v_duration_days > 5 THEN
+      RAISE EXCEPTION 'BRANCH_DURATION_EXCEEDED|%|%', v_new_branch_name, v_duration_days;
+    END IF;
+
+    IF replace(replace(replace(COALESCE(v_new_branch_gov, ''), 'أ', 'ا'), 'إ', 'ا'), 'آ', 'ا') ILIKE '%اسكندرية%'
+       AND NULLIF(btrim(COALESCE(v_event.request_number, '')), '') IS NOT NULL THEN
+      SELECT count(*) INTO v_existing_alex
+      FROM public.marketing_events e
+      JOIN public.branches b ON b.id = e.branch_id
+      WHERE e.id <> p_event_id
+        AND e.scope = 'internal_branch'
+        AND e.request_number = v_event.request_number
+        AND COALESCE(public.safe_parse_jsonb(e.notes)->>'approvalStatus', 'approved') NOT IN ('rejected', 'cancelled')
+        AND replace(replace(replace(COALESCE(b.governorate, ''), 'أ', 'ا'), 'إ', 'ا'), 'آ', 'ا') ILIKE '%اسكندرية%';
+      IF v_existing_alex >= 6 THEN
+        RAISE EXCEPTION 'ALEXANDRIA_BRANCH_LIMIT_EXCEEDED';
+      END IF;
+    END IF;
+
+    v_company_name := btrim(COALESCE(v_old_notes->>'companyName', ''));
+    IF EXISTS (
+      SELECT 1
+      FROM public.marketing_events e
+      WHERE e.id <> p_event_id
+        AND e.scope = 'internal_branch'
+        AND e.branch_id = v_new_branch_id
+        AND COALESCE(public.safe_parse_jsonb(e.notes)->>'approvalStatus', 'approved') NOT IN ('rejected', 'cancelled')
+        AND (
+          (v_event.company_id IS NOT NULL AND e.company_id = v_event.company_id)
+          OR (v_company_name <> '' AND lower(btrim(COALESCE(public.safe_parse_jsonb(e.notes)->>'companyName', ''))) = lower(v_company_name))
+        )
+        AND (
+          to_char(e.start_date, 'YYYY-MM') IN (v_start_month, v_end_month)
+          OR to_char(COALESCE(e.end_date, e.start_date), 'YYYY-MM') IN (v_start_month, v_end_month)
+        )
+    ) THEN
+      RAISE EXCEPTION 'DUPLICATE_BRANCH_MONTH_BOOKING|%|%', v_new_branch_name, v_start_month;
+    END IF;
   END IF;
 
   v_audit_arr := COALESCE(v_old_notes->'auditLog', '[]'::jsonb);
@@ -2493,4 +3024,54 @@ GRANT EXECUTE ON FUNCTION
   public.admin_toggle_app_user_active(UUID),
   public.admin_delete_app_user(UUID),
   public.admin_generate_branch_accounts(TEXT)
+TO authenticated;
+
+-- RLS Helper Function Permissions (restricted from PUBLIC/anon)
+REVOKE ALL ON FUNCTION
+  public.perm_on(JSONB, TEXT),
+  public.is_active_staff(),
+  public.my_branch_id(),
+  public.my_app_user_id(),
+  public.my_app_role(),
+  public.is_promoter(),
+  public.my_company_ids(),
+  public.my_phone_digits(),
+  public.has_full_read(),
+  public.can_edit_app_settings(),
+  public.can_manage_users(),
+  public.is_hq_staff(),
+  public.can_manage_branches(),
+  public.can_write_bookings(),
+  public.can_write_events(),
+  public.can_write_inspections(),
+  public.can_see_event_row(UUID, UUID, UUID, TEXT),
+  public.can_see_event_by_id(UUID),
+  public.can_see_company(UUID),
+  public.can_see_inspection(UUID),
+  public.guard_promoter_event_write(),
+  public.guard_promoter_row_write(),
+  public.guard_attendance_write()
+FROM PUBLIC, anon;
+
+GRANT EXECUTE ON FUNCTION
+  public.perm_on(JSONB, TEXT),
+  public.is_active_staff(),
+  public.my_branch_id(),
+  public.my_app_user_id(),
+  public.my_app_role(),
+  public.is_promoter(),
+  public.my_company_ids(),
+  public.my_phone_digits(),
+  public.has_full_read(),
+  public.can_edit_app_settings(),
+  public.can_manage_users(),
+  public.is_hq_staff(),
+  public.can_manage_branches(),
+  public.can_write_bookings(),
+  public.can_write_events(),
+  public.can_write_inspections(),
+  public.can_see_event_row(UUID, UUID, UUID, TEXT),
+  public.can_see_event_by_id(UUID),
+  public.can_see_company(UUID),
+  public.can_see_inspection(UUID)
 TO authenticated;
